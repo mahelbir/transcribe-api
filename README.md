@@ -1,0 +1,94 @@
+# transcribe-api
+
+[![license](https://img.shields.io/github/license/mahelbir/transcribe-api.svg)](https://github.com/mahelbir/transcribe-api/blob/HEAD/LICENSE)
+
+A local speech-to-text server written in Rust.
+The server sends recordings to a dictation provider and returns the
+transcript in the API format your app expects.
+
+## Supported Integrations
+
+- **API formats**
+    - [OpenAI](docs/apis/openai.md)
+- **Dictation providers**
+    - [Gemini](docs/providers/gemini.md)
+
+## Usage
+
+Keep the server on localhost.
+It accepts two recordings at a time.
+
+### Docker
+
+```bash
+git clone https://github.com/mahelbir/transcribe-api.git
+cd transcribe-api
+cp .env.example .env
+docker compose up -d --build --wait
+```
+
+After cloning, you can also use **Start with Docker** in the
+[launcher](#launcher) to build and start the container in the background.
+
+### Manual
+
+**Requirements**
+
+- Rust and Cargo
+- FFmpeg with `fd` and `libopus` support
+
+```bash
+git clone https://github.com/mahelbir/transcribe-api.git
+cd transcribe-api
+cp .env.example .env
+cargo run --release --locked
+```
+
+To run the server in your terminal, choose **Start without Docker** in the
+[launcher](#launcher).
+
+### Launcher
+
+Open the launcher from the project folder.
+
+- On **macOS or Linux**, run `./start.sh`.
+- On **Windows**, run `.\start.bat` or double-click `start.bat`.
+
+The launcher checks dependencies and creates `.env` from
+[`.env.example`](.env.example) if `.env` is missing.
+The first build can take a few minutes.
+When the launcher prints the API URL, paste it into your app.
+
+### Health Check
+
+Check the server without contacting a dictation provider.
+`http://127.0.0.1:7718/health`
+
+## Configuration
+
+| `.env` variable      | Description                                                                          |
+|----------------------|--------------------------------------------------------------------------------------|
+| `PORT`               | Required local TCP port. The template uses `7718`.                                   |
+| `DICTATION_LANGUAGE` | Default language for transcription (`en`).                                           |
+| `GEMINI_COOKIE`      | Optional [Google session cookies](docs/providers/gemini.md#optional-google-session). |
+
+### Model Selection
+
+Each provider defines its own models and picks a default.
+If you omit `model`, the server uses the default provider's default model.
+
+### Language Selection
+
+Set `language` in your app or append a language code to the full model ID.
+For US English, add `-en-US` to `gemini-natural` to get `gemini-natural-en-US`.
+The server checks `language` first, then the suffix, then `DICTATION_LANGUAGE`.
+
+## How to Update
+
+Run `git pull` in the project folder, then rebuild with Docker or Cargo.
+
+## Support
+
+If this project helps you, please consider giving it a [Star ⭐️](https://github.com/mahelbir/transcribe-api) on
+GitHub.
+This will encourage us to continue developing and maintaining this project.
