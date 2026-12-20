@@ -27,7 +27,12 @@ fn create_ffmpeg_command() -> Command {
     ffmpeg
 }
 
-async fn convert(audio: Bytes, input: &[&str], output: &[&str]) -> Result<Bytes, Failure> {
+async fn convert(
+    audio: Bytes,
+    input: &[&str],
+    output: &[&str],
+    conversion_error: Failure,
+) -> Result<Bytes, Failure> {
     let source = task::spawn_blocking(move || -> io::Result<_> {
         let mut temp = tempfile::tempfile()?;
         temp.write_all(&audio)?;
@@ -41,6 +46,7 @@ async fn convert(audio: Bytes, input: &[&str], output: &[&str]) -> Result<Bytes,
     ffmpeg
         .kill_on_drop(true)
         .stdin(source)
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .args([
             "-nostdin",
@@ -64,12 +70,13 @@ async fn convert(audio: Bytes, input: &[&str], output: &[&str]) -> Result<Bytes,
         .args(["-ac", "1", "-ar", &SAMPLE_RATE.to_string()])
         .args(output)
         .arg("pipe:1");
-    let converted = timeout(Duration::from_secs(60), ffmpeg.output())
+    let process = ffmpeg.spawn().map_err(|_| CONFIG_ERROR)?;
+    let converted = timeout(Duration::from_secs(60), process.wait_with_output())
         .await
         .map_err(|_| Failure::Timeout)?
         .map_err(|_| CONFIG_ERROR)?;
     if !converted.status.success() || converted.stdout.is_empty() {
-        return Err(Failure::InvalidAudio);
+        return Err(conversion_error);
     }
     Ok(converted.stdout.into())
 }
@@ -84,6 +91,7 @@ pub async fn decode_audio(audio: Bytes) -> Result<Bytes, Failure> {
             "-f",
             "s16le",
         ],
+        Failure::InvalidAudio,
     )
     .await?;
     if pcm.len() > MAX_SECONDS * BYTES_PER_SECOND {
@@ -133,6 +141,7 @@ pub async fn encode_webm(pcm: Bytes) -> Result<Bytes, Failure> {
             "-f",
             "webm",
         ],
+        CONFIG_ERROR,
     )
     .await
 }

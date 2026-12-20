@@ -37,6 +37,15 @@ fn splits_near_a_pause_without_losing_or_repeating_samples() {
 }
 
 #[tokio::test]
+async fn reports_an_internal_pcm_encoding_failure_as_unavailable() {
+    let incomplete_sample = Bytes::from_static(&[0]);
+    assert_eq!(
+        encode_webm(incomplete_sample).await,
+        Err(Failure::Unavailable)
+    );
+}
+
+#[tokio::test]
 async fn converts_pcm_to_a_webm_opus_recording() {
     let webm = encode_webm(Bytes::from(vec![0; 32000])).await.unwrap();
     assert_eq!(&webm[..4], &[0x1a, 0x45, 0xdf, 0xa3]);
