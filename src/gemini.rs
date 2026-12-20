@@ -1,0 +1,378 @@
+mod protocol;
+mod session;
+
+#[cfg(test)]
+mod tests;
+
+use std::{path::Path, time::Duration};
+
+use reqwest::{
+    Client, Method, Response, StatusCode,
+    header::{
+        ACCEPT_ENCODING, ACCEPT_LANGUAGE, ACCESS_CONTROL_REQUEST_HEADERS,
+        ACCESS_CONTROL_REQUEST_METHOD, CONTENT_TYPE, COOKIE, HeaderValue, ORIGIN, REFERER,
+    },
+    redirect::Policy,
+};
+use tokio::{sync::OnceCell, time::timeout};
+
+use crate::{
+    audio,
+    dictation::{DictationError as Failure, Provider, Recording, Transcript},
+};
+use protocol::Frames;
+use session::Session;
+
+const MODEL_SMART: &str = "gemini-smart";
+const MODEL_NATURAL: &str = "gemini-natural";
+const MODEL_DETAILED: &str = "gemini-detailed";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelRequest {
+    Preflight,
+    Open,
+    Upload,
+    Receive,
+    Terminate,
+}
+
+impl ChannelRequest {
+    fn method(self) -> Method {
+        match self {
+            Self::Preflight => Method::OPTIONS,
+            Self::Receive => Method::GET,
+            Self::Open | Self::Upload | Self::Terminate => Method::POST,
+        }
+    }
+}
+
+pub struct Gemini {
+    client: Client,
+    session: Session,
+    endpoint: String,
+    key: OnceCell<String>,
+}
+
+fn transport_error(error: reqwest::Error) -> Failure {
+    if error.is_timeout() {
+        Failure::Timeout
+    } else {
+        Failure::Upstream
+    }
+}
+
+fn response_error(status: StatusCode) -> Failure {
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => Failure::RateLimited,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Authentication,
+        _ => Failure::Upstream,
+    }
+}
+
+async fn send(request: reqwest::RequestBuilder) -> Result<Response, Failure> {
+    let response = request.send().await.map_err(transport_error)?;
+    if response.status() != StatusCode::OK {
+        return Err(response_error(response.status()));
+    }
+    Ok(response)
+}
+
+impl Gemini {
+    fn client_builder() -> reqwest::ClientBuilder {
+        Client::builder()
+            .https_only(true)
+            .http1_only()
+            .redirect(Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(80))
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
+    }
+
+    pub fn new(cookie_file: Option<&Path>) -> Result<Self, &'static str> {
+        Self::with_session(Session::load(cookie_file)?)
+    }
+
+    pub fn with_cookie(cookie: &str) -> Result<Self, &'static str> {
+        Self::with_session(Session::parse(cookie)?)
+    }
+
+    fn with_session(session: Session) -> Result<Self, &'static str> {
+        let client = Self::client_builder()
+            .build()
+            .map_err(|_| "Could not initialize HTTPS")?;
+        Ok(Self {
+            endpoint: session.endpoint().to_owned(),
+            client,
+            session,
+            key: OnceCell::new(),
+        })
+    }
+
+    async fn load_key(&self) -> Result<String, Failure> {
+        let mut response = send(self.client.get(format!("{}/app", session::ORIGIN))).await?;
+        let mut page = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if page.len() + chunk.len() > 8 * 1024 * 1024 {
+                return Err(Failure::Upstream);
+            }
+            page.extend_from_slice(&chunk);
+        }
+        session::web_key(std::str::from_utf8(&page).map_err(|_| Failure::Upstream)?)
+    }
+
+    fn request(&self, kind: ChannelRequest, language: &str) -> reqwest::RequestBuilder {
+        let terminate = kind == ChannelRequest::Terminate;
+        let mut request = self
+            .client
+            .request(kind.method(), &self.endpoint)
+            .header(ACCEPT_ENCODING, "gzip, deflate, br, zstd")
+            .header(ACCEPT_LANGUAGE, language)
+            .header("priority", if terminate { "u=4, i" } else { "u=1, i" })
+            .header(ORIGIN, session::ORIGIN)
+            .header(REFERER, format!("{}/", session::ORIGIN))
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", if terminate { "no-cors" } else { "cors" })
+            .header("sec-fetch-site", self.session.fetch_site())
+            .query(&[("VER", "8")]);
+        if !terminate {
+            request = request.query(&[("t", "1")]);
+        }
+        if kind == ChannelRequest::Preflight {
+            return request;
+        }
+        // X-Browser-Validation — no browser validation data is available.
+        // X-Client-Data — no Chrome experiment assignments are available.
+        // X-Sec-CH-UA-Not-A-Border — no verified source for this Chrome-specific field.
+        request
+            .header("x-browser-channel", "stable")
+            .header("x-browser-copyright", "Copyright 2026 Google LLC. All Rights Reserved.")
+            .header("x-browser-year", "2026")
+            .header(
+                "sec-ch-ua",
+                r#""Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159""#,
+            )
+            .header("sec-ch-ua-arch", r#""arm""#)
+            .header("sec-ch-ua-bitness", r#""64""#)
+            .header("sec-ch-ua-form-factors", r#""Desktop""#)
+            .header("sec-ch-ua-full-version", r#""159.0.8154.59""#)
+            .header(
+                "sec-ch-ua-full-version-list",
+                r#""Google Chrome";v="159.0.8154.59", "Not/A)Brand";v="8.0.0.0", "Chromium";v="159.0.8154.59""#,
+            )
+            .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-model", r#""""#)
+            .header("sec-ch-ua-platform", r#""macOS""#)
+            .header("sec-ch-ua-platform-version", r#""27.3.0""#)
+            .header("sec-ch-ua-wow64", "?0")
+    }
+
+    async fn open_channel<'a>(&'a self, language: &'a str) -> Result<Channel<'a>, Failure> {
+        let key = self.key.get_or_try_init(|| self.load_key()).await?;
+        let opening = |kind| {
+            self.request(kind, language).query(&[
+                ("RID", "10000"),
+                ("CVER", "22"),
+                ("X-HTTP-Session-Id", "gsessionid"),
+            ])
+        };
+        let mut headers = self.session.opening_headers()?;
+        headers.insert(
+            "x-goog-api-key",
+            HeaderValue::from_str(key).map_err(|_| Failure::Upstream)?,
+        );
+        headers.insert(
+            "x-webchannel-content-type",
+            HeaderValue::from_static("application/x-protobuf"),
+        );
+        let mut names: Vec<_> = headers
+            .keys()
+            .filter(|name| *name != COOKIE)
+            .map(|name| name.as_str())
+            .collect();
+        names.sort_unstable();
+        let preflight = opening(ChannelRequest::Preflight)
+            .header(
+                ACCESS_CONTROL_REQUEST_METHOD,
+                ChannelRequest::Open.method().as_str(),
+            )
+            .header(ACCESS_CONTROL_REQUEST_HEADERS, names.join(","))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if !preflight.status().is_success() {
+            return Err(response_error(preflight.status()));
+        }
+        preflight.bytes().await.map_err(transport_error)?;
+        let mut response = send(
+            opening(ChannelRequest::Open)
+                .headers(headers)
+                .form(&[("count", "0")]),
+        )
+        .await?;
+        let session = response
+            .headers()
+            .get("x-http-session-id")
+            .and_then(|h| h.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .ok_or(Failure::Upstream)?
+            .to_owned();
+        let mut frames = Frames::default();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            frames.feed(&chunk);
+            if let Some(frame) = frames.read()? {
+                let opening = &frame[0][1];
+                if opening[0] != "c" {
+                    return Err(Failure::Upstream);
+                }
+                let id = opening[1]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(Failure::Upstream)?
+                    .to_owned();
+                return Ok(Channel {
+                    provider: self,
+                    language,
+                    session,
+                    id,
+                });
+            }
+        }
+        Err(Failure::Upstream)
+    }
+
+    async fn transcribe_clip(
+        &self,
+        webm: &[u8],
+        recognizer: &str,
+        language: &str,
+        transcript: &mut Transcript,
+    ) -> Result<(), Failure> {
+        let channel = self.open_channel(language).await?;
+        let config = protocol::settings(recognizer, language);
+        let (_, next_rid) =
+            tokio::try_join!(biased; channel.receive(transcript), channel.upload(config,webm))?;
+        channel.terminate(next_rid).await;
+        Ok(())
+    }
+}
+
+struct Channel<'a> {
+    provider: &'a Gemini,
+    language: &'a str,
+    session: String,
+    id: String,
+}
+
+impl Channel<'_> {
+    fn request(&self, kind: ChannelRequest, rid: &str) -> reqwest::RequestBuilder {
+        self.provider
+            .request(kind, self.language)
+            .headers(self.provider.session.speech_headers())
+            .query(&[
+                ("gsessionid", &*self.session),
+                ("SID", &*self.id),
+                ("RID", rid),
+            ])
+    }
+
+    async fn terminate(&self, rid: usize) {
+        let _ = self
+            .request(ChannelRequest::Terminate, &rid.to_string())
+            .query(&[("TYPE", "terminate")])
+            .header(CONTENT_TYPE, "text/plain;charset=UTF-8")
+            .body("")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+    }
+
+    async fn upload(&self, config: String, webm: &[u8]) -> Result<usize, Failure> {
+        let messages = std::iter::once(config)
+            .chain(webm.chunks(24_000).map(protocol::audio_chunk))
+            .chain(std::iter::once(protocol::FINISH.to_owned()));
+        let mut rid = 10001;
+        for (offset, message) in messages.enumerate() {
+            let response = send(
+                self.request(ChannelRequest::Upload, &rid.to_string())
+                    .query(&[("AID", "0")])
+                    .form(&[
+                        ("count", "1"),
+                        ("ofs", &offset.to_string()),
+                        ("req0___data__", &message),
+                    ]),
+            )
+            .await?;
+            response.bytes().await.map_err(transport_error)?;
+            rid += 1;
+        }
+        Ok(rid)
+    }
+
+    async fn receive(&self, transcript: &mut Transcript) -> Result<(), Failure> {
+        let mut ack = 0;
+        loop {
+            let previous = ack;
+            let mut response = send(
+                self.request(ChannelRequest::Receive, "rpc")
+                    .query(&[("AID", ack)])
+                    .query(&[("CI", "0"), ("TYPE", "xmlhttp")]),
+            )
+            .await?;
+            let mut frames = Frames::default();
+            while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+                frames.feed(&chunk);
+                while let Some(frame) = frames.read()? {
+                    for entry in frame.as_array().ok_or(Failure::Upstream)? {
+                        let sequence = entry[0].as_u64().ok_or(Failure::Upstream)?;
+                        if sequence <= ack {
+                            continue;
+                        }
+                        if sequence != ack + 1 {
+                            return Err(Failure::Upstream);
+                        }
+                        ack = sequence;
+                        match entry[1][0].as_str().ok_or(Failure::Upstream)? {
+                            "noop" => (),
+                            "close" => return Ok(()),
+                            payload => protocol::append_reply(transcript, payload)?,
+                        }
+                    }
+                }
+            }
+            if !frames.is_empty() || ack == previous {
+                return Err(Failure::Upstream);
+            }
+        }
+    }
+}
+
+impl Provider for Gemini {
+    const ID: &'static str = "gemini";
+    const MODEL_DEFAULT: &'static str = MODEL_SMART;
+    const MODELS_ADDITIONAL: &'static [&'static str] = &[MODEL_NATURAL, MODEL_DETAILED];
+
+    async fn transcribe(&self, recording: Recording) -> Result<Transcript, Failure> {
+        let (recognizer, word_parts) = match recording.model {
+            MODEL_SMART => ("beyond-a2a-recognizer", None),
+            MODEL_NATURAL => ("intelligent-dictation", None),
+            MODEL_DETAILED => ("recognizer", Some(Vec::new())),
+            _ => return Err(Failure::UnsupportedModel),
+        };
+        let pcm = audio::decode_audio(recording.audio).await?;
+        let mut transcript = Transcript {
+            word_parts,
+            ..Transcript::default()
+        };
+        for part in audio::split_pcm(pcm) {
+            let webm = audio::encode_webm(part).await?;
+            timeout(
+                Duration::from_secs(120),
+                self.transcribe_clip(&webm, recognizer, &recording.language, &mut transcript),
+            )
+            .await
+            .map_err(|_| Failure::Timeout)??;
+        }
+        Ok(transcript)
+    }
+}

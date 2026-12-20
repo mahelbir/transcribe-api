@@ -1,0 +1,326 @@
+use super::*;
+use crate::dictation::Dictation;
+use axum::{
+    Router,
+    extract::{Form, Request},
+    http::header::{ACCEPT_ENCODING, ACCEPT_LANGUAGE, COOKIE, USER_AGENT},
+    middleware::{self, Next},
+    response::IntoResponse,
+    routing::post,
+};
+use bytes::Bytes;
+use flate2::{Compression, write::GzEncoder};
+use std::{
+    collections::HashMap,
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tokio::net::TcpListener;
+
+const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Plain,
+    Recording(&'static str),
+    Gzip,
+    Gap,
+    Denied,
+    TerminationFailed,
+}
+
+#[derive(Default)]
+struct ChannelRequests {
+    preflights: AtomicUsize,
+    openings: AtomicUsize,
+    uploads: AtomicUsize,
+    terminations: AtomicUsize,
+}
+
+impl ChannelRequests {
+    fn assert_complete(&self) {
+        assert_eq!(self.preflights.load(Ordering::SeqCst), 1);
+        assert_eq!(self.openings.load(Ordering::SeqCst), 1);
+        assert_eq!(self.uploads.load(Ordering::SeqCst), 3);
+        assert_eq!(self.terminations.load(Ordering::SeqCst), 1);
+    }
+}
+
+fn assert_channel_headers(request: &Request, signed_in: bool, terminate: bool) {
+    let headers = request.headers();
+    let preflight = request.method() == reqwest::Method::OPTIONS;
+    assert_eq!(headers["sec-fetch-dest"], "empty");
+    assert_eq!(
+        headers["sec-fetch-mode"],
+        if terminate { "no-cors" } else { "cors" }
+    );
+    assert_eq!(
+        headers["sec-fetch-site"],
+        if signed_in { "same-site" } else { "cross-site" }
+    );
+    assert_eq!(headers["origin"], "https://gemini.google.com");
+    for name in [
+        "x-browser-validation",
+        "x-client-data",
+        "x-sec-ch-ua-not-a-border",
+    ] {
+        assert!(!headers.contains_key(name));
+    }
+    assert_eq!(headers.contains_key(COOKIE), signed_in && !preflight);
+    if preflight {
+        assert_eq!(headers["access-control-request-method"], "POST");
+        let expected = if signed_in {
+            "authorization,x-goog-api-key,x-goog-authuser,x-goog-encode-response-if-executable,x-webchannel-content-type"
+        } else {
+            "x-goog-api-key,x-webchannel-content-type"
+        };
+        assert_eq!(headers["access-control-request-headers"], expected);
+        for name in expected.split(',') {
+            assert!(!headers.contains_key(name));
+        }
+        assert!(
+            !headers
+                .keys()
+                .any(|name| name.as_str().starts_with("sec-ch-ua")
+                    || name.as_str().starts_with("x-browser-"))
+        );
+    } else {
+        assert_client_hints(request);
+        assert!(!headers.contains_key("access-control-request-method"));
+        assert!(!headers.contains_key("access-control-request-headers"));
+        assert_eq!(headers["x-browser-channel"], "stable");
+        assert_eq!(headers["x-browser-year"], "2026");
+        assert_eq!(
+            headers["x-browser-copyright"],
+            "Copyright 2026 Google LLC. All Rights Reserved."
+        );
+    }
+}
+
+fn assert_client_hints(request: &Request) {
+    let expected = [
+        (
+            "sec-ch-ua",
+            r#""Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159""#,
+        ),
+        ("sec-ch-ua-arch", r#""arm""#),
+        ("sec-ch-ua-bitness", r#""64""#),
+        ("sec-ch-ua-form-factors", r#""Desktop""#),
+        ("sec-ch-ua-full-version", r#""159.0.8154.59""#),
+        (
+            "sec-ch-ua-full-version-list",
+            r#""Google Chrome";v="159.0.8154.59", "Not/A)Brand";v="8.0.0.0", "Chromium";v="159.0.8154.59""#,
+        ),
+        ("sec-ch-ua-mobile", r#"?0"#),
+        ("sec-ch-ua-model", r#""""#),
+        ("sec-ch-ua-platform", r#""macOS""#),
+        ("sec-ch-ua-platform-version", r#""27.3.0""#),
+        ("sec-ch-ua-wow64", r#"?0"#),
+    ];
+    for (name, hint) in expected {
+        let mut sent = request.headers().get_all(name).iter();
+        assert_eq!(
+            sent.next().and_then(|header| header.to_str().ok()),
+            Some(hint),
+            "{name}"
+        );
+        assert!(sent.next().is_none(), "duplicate {name}");
+    }
+}
+
+async fn fixture(
+    response: Reply,
+    cookie_file: Option<&Path>,
+    language: &'static str,
+) -> (Gemini, Arc<ChannelRequests>) {
+    let received = Arc::new(ChannelRequests::default());
+    let uploads = received.clone();
+    let route = post(async move |Form(fields): Form<HashMap<String,String>>| {
+        if fields["count"] == "0" {
+            let body = r#"[[0,["c","session","",8,15,30000]]]"#;
+            return ([("x-http-session-id","sample")],format!("{}\n{body}",body.len()));
+        }
+        let index = uploads.uploads.fetch_add(1,Ordering::SeqCst);
+        assert_eq!(fields["ofs"],index.to_string());
+        let payload = &fields["req0___data__"];
+        match (index, response) {
+            (0, Reply::Recording(recognizer)) => assert_eq!(payload, &protocol::settings(recognizer, language)),
+            (0, _) if language == "en-US" => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEJEgcKBWVuLVVT4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwEUCgdSBWVuLVVTKAHAAgHIAgGgAwE="),
+            (0, _) => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEGEgQKAmVu4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwERCgRSAmVuKAHAAgHIAgGgAwE="),
+            (1, Reply::Recording(_)) => assert!(!payload.is_empty()),
+            (1, _) => assert_eq!(payload, "6o6PAQcKBWF1ZGlv"),
+            (2, _) => assert_eq!(payload, "GAE="),
+            _ => panic!("unexpected upload"),
+        }
+        ([("content-type","text/plain")],"7\n[1,2,3]".to_owned())
+    }).get(async move || {
+        let reply = r#"[[1,["noop"]],[2,["yo/kBCUKIxohGh8KC0ZpcnN0IHBhcnQuYhDiloFmaXJzdCDiloFwYXJ0"]],[3,["close"]]]"#;
+        let reply = if matches!(response, Reply::Gap) { r#"[[1,["noop"]],[3,["close"]]]"# } else { reply };
+        let frame = format!("{}\n{reply}", reply.len());
+        if !matches!(response, Reply::Gzip) {
+            return ([("content-encoding","identity")],frame.into_bytes());
+        }
+        let mut encoded = GzEncoder::new(Vec::new(), Compression::fast());
+        encoded.write_all(frame.as_bytes()).unwrap();
+        ([("content-encoding","gzip")], encoded.finish().unwrap())
+    });
+    let signed_in = cookie_file.is_some();
+    let requests = received.clone();
+    let app = Router::new().route("/", route).layer(middleware::from_fn(
+        move |request: Request, next: Next| {
+          let requests = requests.clone();
+          async move {
+            let query = request.uri().query().unwrap_or_default();
+            let terminate = query.split('&').any(|pair| pair == "TYPE=terminate");
+            let opening = query.split('&').any(|pair| pair == "CVER=22");
+            assert_channel_headers(&request, signed_in, terminate);
+            assert_eq!(
+                request.headers()[USER_AGENT],
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+            );
+            assert_eq!(
+                request.headers()[ACCEPT_ENCODING],
+                "gzip, deflate, br, zstd"
+            );
+            assert_eq!(request.headers()[ACCEPT_LANGUAGE], language);
+            if request.method() == reqwest::Method::OPTIONS {
+                assert!(opening);
+                assert_eq!(requests.openings.load(Ordering::SeqCst), 0);
+                requests.preflights.fetch_add(1, Ordering::SeqCst);
+                return match response {
+                    Reply::Denied => StatusCode::FORBIDDEN,
+                    Reply::Plain => StatusCode::OK,
+                    _ => StatusCode::NO_CONTENT,
+                }.into_response();
+            }
+            assert_eq!(requests.preflights.load(Ordering::SeqCst), 1);
+            if opening {
+                assert_eq!(request.method(), reqwest::Method::POST);
+                requests.openings.fetch_add(1, Ordering::SeqCst);
+            }
+            if terminate {
+                assert_eq!(request.method(), reqwest::Method::POST);
+                assert!(query.split('&').any(|pair| pair == "SID=session"));
+                assert!(query.split('&').any(|pair| pair == "RID=10004"));
+                assert_eq!(requests.uploads.load(Ordering::SeqCst), 3);
+                requests.terminations.fetch_add(1, Ordering::SeqCst);
+                return if matches!(response, Reply::TerminationFailed) { StatusCode::BAD_GATEWAY } else { StatusCode::OK }.into_response();
+            }
+            assert_eq!(request.headers()["priority"], "u=1, i");
+            next.run(request).await
+          }
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut provider = Gemini::new(cookie_file).unwrap();
+    provider.client = Gemini::client_builder().https_only(false).build().unwrap();
+    provider.endpoint = format!("http://{address}/");
+    provider.key.set("example".to_owned()).unwrap();
+    (provider, received)
+}
+
+#[tokio::test]
+async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
+    let audio = audio::encode_webm(Bytes::from(vec![0; 32000]))
+        .await
+        .unwrap();
+    for (model, recognizer, word_parts) in [
+        (None, "beyond-a2a-recognizer", None),
+        (Some("gemini-smart-en"), "beyond-a2a-recognizer", None),
+        (Some("gemini-natural"), RECOGNIZER_NATURAL, None),
+        (
+            Some("gemini-detailed"),
+            "recognizer",
+            Some(vec!["▁first".to_owned(), "▁part".to_owned()]),
+        ),
+    ] {
+        let (provider, received) = fixture(Reply::Recording(recognizer), None, "en").await;
+        let dictation = Dictation::new(provider).unwrap();
+        let transcript = dictation
+            .reserve()
+            .unwrap()
+            .transcribe(audio.clone(), model, None)
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, "First part.");
+        assert_eq!(transcript.word_parts, word_parts, "{model:?}");
+        received.assert_complete();
+    }
+}
+
+#[tokio::test]
+async fn sends_config_audio_and_finish_and_reads_the_channel() {
+    let (provider, received) = fixture(Reply::Plain, None, "en").await;
+    let mut transcript = Transcript::default();
+    provider
+        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "First part.");
+    assert!(transcript.word_parts.is_none());
+    received.assert_complete();
+}
+
+#[tokio::test]
+async fn rejects_a_gap_in_the_server_response_sequence() {
+    let (provider, _) = fixture(Reply::Gap, None, "en").await;
+    let mut transcript = Transcript::default();
+    let outcome = provider
+        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .await;
+    assert_eq!(outcome, Err(Failure::Upstream));
+}
+
+#[tokio::test]
+async fn uses_the_captured_user_agent_with_an_explicit_session() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    writeln!(file, "SAPISID=sample; __Secure-1PSID=example").unwrap();
+    let (provider, received) = fixture(Reply::Gzip, Some(file.path()), "en").await;
+    let mut transcript = Transcript::default();
+    provider
+        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .await
+        .unwrap();
+    received.assert_complete();
+}
+
+#[tokio::test]
+async fn preserves_the_regional_language_and_decodes_gzip() {
+    let (provider, _) = fixture(Reply::Gzip, None, "en-US").await;
+    let mut transcript = Transcript::default();
+    provider
+        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en-US", &mut transcript)
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "First part.");
+}
+
+#[tokio::test]
+async fn stops_before_opening_a_channel_when_preflight_fails() {
+    let (provider, received) = fixture(Reply::Denied, None, "en").await;
+    let mut transcript = Transcript::default();
+    let outcome = provider
+        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .await;
+    assert_eq!(outcome, Err(Failure::Authentication));
+    assert_eq!(received.preflights.load(Ordering::SeqCst), 1);
+    assert_eq!(received.openings.load(Ordering::SeqCst), 0);
+    assert_eq!(received.uploads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn keeps_the_transcript_when_the_channel_is_already_closed() {
+    let (provider, received) = fixture(Reply::TerminationFailed, None, "en").await;
+    let mut transcript = Transcript::default();
+    provider
+        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "First part.");
+    received.assert_complete();
+}
