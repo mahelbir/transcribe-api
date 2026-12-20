@@ -203,6 +203,7 @@ rustc-ice-*.txt
 
 # ignore-files: project
 /.reference/
+*.cookie
 
 # ignore-files: guard
 **/.env

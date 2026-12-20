@@ -302,6 +302,7 @@ LICENSE
 
 # ignore-files: project
 /.reference/
+**/*.cookie
 
 # ignore-files: guard
 **/.env

@@ -60,6 +60,16 @@ fn health_check_uses_the_configured_port() {
 }
 
 #[test]
+fn preserves_spaces_and_special_characters_in_quoted_cookies() {
+    let config = b"GEMINI_COOKIE='name1=example; name2=$sample#test'\n";
+    let entries = read_settings(&config[..]).unwrap();
+    assert_eq!(
+        entries["GEMINI_COOKIE"],
+        "name1=example; name2=$sample#test"
+    );
+}
+
+#[test]
 fn accepts_a_cookie_value_and_keeps_empty_values_disabled() {
     for cookie in ["", "  ", "test=sample"] {
         let options = Options::try_parse_from([BINARY_NAME, "--port", "9456"]).unwrap();

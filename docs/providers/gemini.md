@@ -28,12 +28,18 @@ A cut can split a word.
 ## Optional Google session
 
 Leave the session settings unset for cookie-free dictation (the default).
-To use your Google session, set `GEMINI_COOKIE` in `.env` to the cookie
-pairs from one session and restart the server.
+Replace the placeholders with cookie pairs from one Google session.
+Restart after adding cookies or replacing expired ones.
+
+In `.env`, use one line and single quotes to preserve spaces, `$` and `#`.
+
+```dotenv
+GEMINI_COOKIE='name1=value1; name2=value2'
+```
 
 ### Cookie file
 
-For standalone runs, save the cookie pairs on one line in a plain text file.
+For standalone runs, save one line of plain text outside the project folder.
 The `Cookie:` prefix is optional.
 
 ```text
