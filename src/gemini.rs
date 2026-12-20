@@ -14,7 +14,10 @@ use reqwest::{
     },
     redirect::Policy,
 };
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, timeout_at},
+};
 
 use crate::{
     audio,
@@ -264,11 +267,22 @@ impl Gemini {
         language: &str,
         transcript: &mut Transcript,
     ) -> Result<(), Failure> {
-        let channel = self.open_channel(language).await?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let channel = timeout_at(deadline, self.open_channel(language))
+            .await
+            .map_err(|_| Failure::Timeout)??;
         let config = protocol::settings(recognizer, language);
-        let (_, next_rid) =
-            tokio::try_join!(biased; channel.receive(transcript), channel.upload(config,webm))?;
+        let mut next_rid = 10001;
+        let transfer = timeout_at(deadline, async {
+            tokio::try_join!(
+                biased;
+                channel.receive(transcript),
+                channel.upload(config, webm, &mut next_rid)
+            )
+        })
+        .await;
         channel.terminate(next_rid).await;
+        transfer.map_err(|_| Failure::Timeout)??;
         Ok(())
     }
 }
@@ -303,12 +317,18 @@ impl Channel<'_> {
             .await;
     }
 
-    async fn upload(&self, config: String, webm: &[u8]) -> Result<usize, Failure> {
+    async fn upload(
+        &self,
+        config: String,
+        webm: &[u8],
+        next_rid: &mut usize,
+    ) -> Result<(), Failure> {
         let messages = std::iter::once(config)
             .chain(webm.chunks(24_000).map(protocol::audio_chunk))
             .chain(std::iter::once(protocol::FINISH.to_owned()));
-        let mut rid = 10001;
         for (offset, message) in messages.enumerate() {
+            let rid = *next_rid;
+            *next_rid += 1;
             let response = send(
                 self.request(ChannelRequest::Upload, &rid.to_string())
                     .query(&[("AID", "0")])
@@ -320,9 +340,8 @@ impl Channel<'_> {
             )
             .await?;
             response.bytes().await.map_err(transport_error)?;
-            rid += 1;
         }
-        Ok(rid)
+        Ok(())
     }
 
     async fn receive(&self, transcript: &mut Transcript) -> Result<(), Failure> {
@@ -382,12 +401,8 @@ impl Provider for Gemini {
         };
         for part in audio::split_pcm(pcm) {
             let webm = audio::encode_webm(part).await?;
-            timeout(
-                Duration::from_secs(120),
-                self.transcribe_clip(&webm, recognizer, &recording.language, &mut transcript),
-            )
-            .await
-            .map_err(|_| Failure::Timeout)??;
+            self.transcribe_clip(&webm, recognizer, &recording.language, &mut transcript)
+                .await?;
         }
         Ok(transcript)
     }

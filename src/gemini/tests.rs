@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Notify};
 
 const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
 
@@ -31,6 +31,7 @@ enum Reply {
     Denied,
     KeyRejected,
     TerminationFailed,
+    TerminationDelayed,
 }
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ struct ChannelRequests {
     preflights: AtomicUsize,
     openings: AtomicUsize,
     uploads: AtomicUsize,
+    upload_finished: Notify,
     terminations: AtomicUsize,
 }
 
@@ -140,6 +142,7 @@ async fn fixture(
 ) -> (Gemini, Arc<ChannelRequests>) {
     let received = Arc::new(ChannelRequests::default());
     let uploads = received.clone();
+    let replies = received.clone();
     let route = post(async move |Form(fields): Form<HashMap<String,String>>| {
         if fields["count"] == "0" {
             let body = r#"[[0,["c","session","",8,15,30000]]]"#;
@@ -157,8 +160,12 @@ async fn fixture(
             (2, _) => assert_eq!(payload, "GAE="),
             _ => panic!("unexpected upload"),
         }
+        if index == 2 {
+            uploads.upload_finished.notify_one();
+        }
         ([("content-type","text/plain")],"7\n[1,2,3]".to_owned())
     }).get(async move || {
+        replies.upload_finished.notified().await;
         let reply = r#"[[1,["noop"]],[2,["yo/kBCUKIxohGh8KC0ZpcnN0IHBhcnQuYhDiloFmaXJzdCDiloFwYXJ0"]],[3,["close"]]]"#;
         let reply = if matches!(response, Reply::Gap) { r#"[[1,["noop"]],[3,["close"]]]"# } else { reply };
         let frame = format!("{}\n{reply}", reply.len());
@@ -214,6 +221,9 @@ async fn fixture(
                 assert!(query.split('&').any(|pair| pair == "RID=10004"));
                 assert_eq!(requests.uploads.load(Ordering::SeqCst), 3);
                 requests.terminations.fetch_add(1, Ordering::SeqCst);
+                if matches!(response, Reply::TerminationDelayed) {
+                    std::future::pending::<()>().await;
+                }
                 return if matches!(response, Reply::TerminationFailed) { StatusCode::BAD_GATEWAY } else { StatusCode::OK }.into_response();
             }
             assert_eq!(request.headers()["priority"], "u=1, i");
@@ -301,12 +311,13 @@ async fn sends_config_audio_and_finish_and_reads_the_channel() {
 
 #[tokio::test]
 async fn rejects_a_gap_in_the_server_response_sequence() {
-    let (provider, _) = fixture(Reply::Gap, None, "en").await;
+    let (provider, received) = fixture(Reply::Gap, None, "en").await;
     let mut transcript = Transcript::default();
     let outcome = provider
         .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
         .await;
     assert_eq!(outcome, Err(Failure::Upstream));
+    received.assert_complete();
 }
 
 #[tokio::test]
@@ -347,13 +358,15 @@ async fn stops_before_opening_a_channel_when_preflight_fails() {
 }
 
 #[tokio::test]
-async fn keeps_the_transcript_when_the_channel_is_already_closed() {
-    let (provider, received) = fixture(Reply::TerminationFailed, None, "en").await;
-    let mut transcript = Transcript::default();
-    provider
-        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
-        .await
-        .unwrap();
-    assert_eq!(transcript.text, "First part.");
-    received.assert_complete();
+async fn keeps_the_transcript_when_termination_fails_or_times_out() {
+    for reply in [Reply::TerminationFailed, Reply::TerminationDelayed] {
+        let (provider, received) = fixture(reply, None, "en").await;
+        let mut transcript = Transcript::default();
+        provider
+            .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, "First part.");
+        received.assert_complete();
+    }
 }
