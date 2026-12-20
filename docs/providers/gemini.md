@@ -1,9 +1,11 @@
 # Gemini dictation
 
-`transcribe-api` sends audio to the dictation service behind the microphone
-button in [Gemini](https://gemini.google.com/).
+`transcribe-api` uses the same dictation interface as the microphone in the
+[Gemini web app](https://gemini.google.com/).
 This unofficial interface may change.
-You can start without a Google account or cookies.
+It doesn't use Google AI Studio.
+You don't need a Gemini API key, Google account or
+[session cookies](#optional-google-session).
 
 ## Models
 

@@ -11,7 +11,8 @@ transcript in the API format your app expects.
 - **API formats**
     - [OpenAI](docs/apis/openai.md)
 - **Dictation providers**
-    - [Gemini](docs/providers/gemini.md)
+    - [Gemini](docs/providers/gemini.md) uses web dictation with or without
+      Google session cookies. It doesn't use Google AI Studio.
 
 ## Usage
 
