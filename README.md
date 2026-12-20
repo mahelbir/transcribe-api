@@ -45,15 +45,19 @@ cp .env.example .env
 cargo run --release --locked
 ```
 
-To run the server in your terminal, choose **Start without Docker** in the
-[launcher](#launcher).
+The [launcher](#launcher) offers two local modes.
+
+- **Start locally (foreground)** keeps the server in your terminal.
+- **Start locally (background)** lets you close the terminal once the
+  server is ready. Output goes to `target/transcribe-api.log`.
+  On Windows, errors go to `target/transcribe-api.err`.
 
 ### Launcher
 
 Open the launcher from the project folder.
 
-- On **macOS or Linux**, run `./start.sh`.
-- On **Windows**, run `.\start.bat` or double-click `start.bat`.
+- On **macOS or Linux**, run `./api.sh`.
+- On **Windows**, run `.\api.bat` or double-click `api.bat`.
 
 The launcher checks dependencies and creates `.env` from
 [`.env.example`](.env.example) if `.env` is missing.

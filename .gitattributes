@@ -1,2 +1,2 @@
-start.sh text eol=lf
-start.bat text eol=crlf
+api.sh text eol=lf
+api.bat text eol=crlf
