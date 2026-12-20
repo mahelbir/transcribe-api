@@ -16,8 +16,8 @@ fn print_api_url(address: SocketAddr) {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = settings::Settings::load()?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
     if options.health_check {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
         let response = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dictation = Dictation::new(provider)?.with_language(options.language);
     let app = router(Arc::new(dictation), openai::router());
     let listener = TcpListener::bind((options.bind_address, options.port)).await?;
-    print_api_url(listener.local_addr()?);
+    print_api_url(address);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

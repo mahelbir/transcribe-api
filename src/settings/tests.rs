@@ -116,6 +116,16 @@ fn allows_an_explicit_container_bind_address() {
 }
 
 #[test]
+fn rejects_bind_addresses_unreachable_from_the_local_health_check() {
+    for address in ["127.0.0.2", "192.0.2.1"] {
+        let options =
+            Options::try_parse_from([BINARY_NAME, "--bind-address", address, "--port", "9456"])
+                .unwrap();
+        assert!(Settings::resolve(options, |_| None).is_err());
+    }
+}
+
+#[test]
 fn reads_personal_settings_and_prioritizes_command_line_over_the_file() {
     let config = b"DICTATION_LANGUAGE=fr\nPORT=9666\nGEMINI_COOKIE_FILE=/tmp/demo\n";
     let entries = read_settings(&config[..]).unwrap();

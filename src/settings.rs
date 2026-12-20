@@ -58,6 +58,12 @@ impl Settings {
         options: Options,
         setting: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, &'static str> {
+        if !matches!(
+            options.bind_address,
+            Ipv4Addr::LOCALHOST | Ipv4Addr::UNSPECIFIED
+        ) {
+            return Err("Use 127.0.0.1 locally or 0.0.0.0 in Docker.");
+        }
         let language = parse_language(
             &setting("DICTATION_LANGUAGE").unwrap_or_else(|| LANGUAGE_DEFAULT.to_owned()),
         )?;
