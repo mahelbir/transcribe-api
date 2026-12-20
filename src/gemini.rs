@@ -14,7 +14,7 @@ use reqwest::{
     },
     redirect::Policy,
 };
-use tokio::{sync::OnceCell, time::timeout};
+use tokio::{sync::Mutex, time::timeout};
 
 use crate::{
     audio,
@@ -50,7 +50,8 @@ pub struct Gemini {
     client: Client,
     session: Session,
     endpoint: String,
-    key: OnceCell<String>,
+    web_url: String,
+    web_key: Mutex<Option<HeaderValue>>,
 }
 
 fn transport_error(error: reqwest::Error) -> Failure {
@@ -71,6 +72,10 @@ fn response_error(http_status: StatusCode) -> Failure {
 
 async fn send(request: reqwest::RequestBuilder) -> Result<Response, Failure> {
     let response = request.send().await.map_err(transport_error)?;
+    check_response(response)
+}
+
+fn check_response(response: Response) -> Result<Response, Failure> {
     if response.status() != StatusCode::OK {
         return Err(response_error(response.status()));
     }
@@ -103,14 +108,19 @@ impl Gemini {
             .map_err(|_| "Could not initialize HTTPS")?;
         Ok(Self {
             endpoint: session.endpoint().to_owned(),
+            web_url: format!("{}/app", session::ORIGIN),
             client,
             session,
-            key: OnceCell::new(),
+            web_key: Mutex::new(None),
         })
     }
 
-    async fn load_key(&self) -> Result<String, Failure> {
-        let mut response = send(self.client.get(format!("{}/app", session::ORIGIN))).await?;
+    async fn load_web_key(&self) -> Result<HeaderValue, Failure> {
+        let mut cached_key = self.web_key.lock().await;
+        if let Some(web_key) = cached_key.as_ref() {
+            return Ok(web_key.clone());
+        }
+        let mut response = send(self.client.get(&self.web_url)).await?;
         let mut page = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
             if page.len() + chunk.len() > 8 * 1024 * 1024 {
@@ -118,7 +128,9 @@ impl Gemini {
             }
             page.extend_from_slice(&chunk);
         }
-        session::web_key(std::str::from_utf8(&page).map_err(|_| Failure::Upstream)?)
+        let web_key = session::web_key(std::str::from_utf8(&page).map_err(|_| Failure::Upstream)?)?;
+        let web_key = HeaderValue::from_str(&web_key).map_err(|_| Failure::Upstream)?;
+        Ok(cached_key.insert(web_key).clone())
     }
 
     fn request(&self, kind: ChannelRequest, language: &str) -> reqwest::RequestBuilder {
@@ -165,7 +177,7 @@ impl Gemini {
     }
 
     async fn open_channel<'a>(&'a self, language: &'a str) -> Result<Channel<'a>, Failure> {
-        let key = self.key.get_or_try_init(|| self.load_key()).await?;
+        let web_key = self.load_web_key().await?;
         let opening = |kind| {
             self.request(kind, language).query(&[
                 ("RID", "10000"),
@@ -174,10 +186,7 @@ impl Gemini {
             ])
         };
         let mut headers = self.session.opening_headers()?;
-        headers.insert(
-            "x-goog-api-key",
-            HeaderValue::from_str(key).map_err(|_| Failure::Upstream)?,
-        );
+        headers.insert("x-goog-api-key", web_key.clone());
         headers.insert(
             "x-webchannel-content-type",
             HeaderValue::from_static("application/x-protobuf"),
@@ -201,12 +210,22 @@ impl Gemini {
             return Err(response_error(preflight.status()));
         }
         preflight.bytes().await.map_err(transport_error)?;
-        let mut response = send(
-            opening(ChannelRequest::Open)
-                .headers(headers)
-                .form(&[("count", "0")]),
-        )
-        .await?;
+        let response = opening(ChannelRequest::Open)
+            .headers(headers)
+            .form(&[("count", "0")])
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            let mut cached_key = self.web_key.lock().await;
+            if cached_key.as_ref() == Some(&web_key) {
+                *cached_key = None;
+            }
+        }
+        let mut response = check_response(response)?;
         let session = response
             .headers()
             .get("x-http-session-id")

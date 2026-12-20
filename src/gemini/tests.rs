@@ -6,7 +6,7 @@ use axum::{
     http::header::{ACCEPT_ENCODING, ACCEPT_LANGUAGE, COOKIE, USER_AGENT},
     middleware::{self, Next},
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
 };
 use bytes::Bytes;
 use flate2::{Compression, write::GzEncoder};
@@ -29,11 +29,13 @@ enum Reply {
     Gzip,
     Gap,
     Denied,
+    KeyRejected,
     TerminationFailed,
 }
 
 #[derive(Default)]
 struct ChannelRequests {
+    key_fetches: AtomicUsize,
     preflights: AtomicUsize,
     openings: AtomicUsize,
     uploads: AtomicUsize,
@@ -188,18 +190,23 @@ async fn fixture(
             assert_eq!(request.headers()[ACCEPT_LANGUAGE], language);
             if request.method() == reqwest::Method::OPTIONS {
                 assert!(opening);
-                assert_eq!(requests.openings.load(Ordering::SeqCst), 0);
-                requests.preflights.fetch_add(1, Ordering::SeqCst);
+                let previous = requests.preflights.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(requests.openings.load(Ordering::SeqCst), previous);
                 return match response {
                     Reply::Denied => StatusCode::FORBIDDEN,
                     Reply::Plain => StatusCode::OK,
                     _ => StatusCode::NO_CONTENT,
                 }.into_response();
             }
-            assert_eq!(requests.preflights.load(Ordering::SeqCst), 1);
             if opening {
                 assert_eq!(request.method(), reqwest::Method::POST);
-                requests.openings.fetch_add(1, Ordering::SeqCst);
+                let attempt = requests.openings.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(requests.preflights.load(Ordering::SeqCst), attempt + 1);
+                if matches!(response, Reply::KeyRejected)
+                    && request.headers()["x-goog-api-key"] == "AIza00000000000000000000000000000000000"
+                {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
             }
             if terminate {
                 assert_eq!(request.method(), reqwest::Method::POST);
@@ -214,13 +221,21 @@ async fn fixture(
           }
         },
     ));
+    let page_requests = received.clone();
+    let app = app.route(
+        "/app",
+        get(async move || {
+            let index = page_requests.key_fetches.fetch_add(1, Ordering::SeqCst);
+            format!(r#"{{"VVlN6d":"AIza{index:035}"}}"#)
+        }),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut provider = Gemini::new(cookie_file).unwrap();
     provider.client = Gemini::client_builder().https_only(false).build().unwrap();
     provider.endpoint = format!("http://{address}/");
-    provider.key.set("example".to_owned()).unwrap();
+    provider.web_url = format!("http://{address}/app");
     (provider, received)
 }
 
@@ -251,6 +266,24 @@ async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
         assert_eq!(transcript.word_parts, word_parts, "{model:?}");
         received.assert_complete();
     }
+}
+
+#[tokio::test]
+async fn refreshes_a_rejected_web_key_on_the_next_request_without_replaying_audio() {
+    let (provider, received) = fixture(Reply::KeyRejected, None, "en").await;
+    let mut transcript = Transcript::default();
+    let first = provider
+        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .await;
+    assert_eq!(first, Err(Failure::Authentication));
+    assert_eq!(received.uploads.load(Ordering::SeqCst), 0);
+    provider
+        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .await
+        .unwrap();
+    assert_eq!(received.key_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(received.uploads.load(Ordering::SeqCst), 3);
+    assert_eq!(transcript.text, "First part.");
 }
 
 #[tokio::test]
