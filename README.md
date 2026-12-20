@@ -65,11 +65,15 @@ When the launcher prints the API URL, paste it into your app.
 Check the server without contacting a dictation provider.
 `http://127.0.0.1:7718/health`
 
+If you set `TRANSCRIBE_API_KEY`, send `Authorization: Bearer <key>` with
+every request, including health checks.
+
 ## Configuration
 
 | `.env` variable      | Description                                                                          |
 |----------------------|--------------------------------------------------------------------------------------|
 | `PORT`               | Required local TCP port. The template uses `7718`.                                   |
+| `TRANSCRIBE_API_KEY` | Optional API key shared by all clients.                                              |
 | `DICTATION_LANGUAGE` | Default language for transcription (`en`).                                           |
 | `GEMINI_COOKIE`      | Optional [Google session cookies](docs/providers/gemini.md#optional-google-session). |
 

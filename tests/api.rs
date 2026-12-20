@@ -1,8 +1,10 @@
-use reqwest::{Client, multipart};
+use reqwest::{Client, Method, multipart};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use transcribe_api::{dictation::Dictation, gemini::Gemini, openai, router};
+use transcribe_api::{dictation::Dictation, gemini::Gemini, openai, router_with_api_key};
+
+const TRANSCRIBE_API_KEY: &str = "test-only-secret";
 
 async fn upload(form: multipart::Form) -> reqwest::Response {
     Client::new()
@@ -16,7 +18,11 @@ async fn upload(form: multipart::Form) -> reqwest::Response {
 #[tokio::test]
 async fn blocks_browser_origins_and_nonlocal_hosts() {
     let endpoint = format!("{}/openai/v1/audio/transcriptions", serve().await);
-    for (header, entry) in [("origin", "https://example.org"), ("host", "example.org")] {
+    for (header, entry) in [
+        ("origin", "https://example.org"),
+        ("origin", "null"),
+        ("host", "example.org"),
+    ] {
         let response = Client::new()
             .post(&endpoint)
             .header(header, entry)
@@ -24,6 +30,40 @@ async fn blocks_browser_origins_and_nonlocal_hosts() {
             .await
             .unwrap();
         assert_eq!(response.status(), 403);
+    }
+}
+
+#[tokio::test]
+async fn requires_the_configured_api_key_before_handling_any_request() {
+    let base = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
+    let client = Client::new();
+    for (method, path, expected) in [
+        (Method::GET, "/health", 200),
+        (Method::GET, "/openai/v1/models", 200),
+        (Method::POST, "/openai/v1/audio/transcriptions", 400),
+    ] {
+        let request = || client.request(method.clone(), format!("{base}{path}"));
+        for unauthorized in [
+            request(),
+            request().bearer_auth("incorrect"),
+            request().header("authorization", TRANSCRIBE_API_KEY),
+            request()
+                .bearer_auth(TRANSCRIBE_API_KEY)
+                .bearer_auth("extra"),
+        ] {
+            let response = unauthorized.send().await.unwrap();
+            assert_eq!(response.status(), 401, "{path}");
+            assert_eq!(response.headers()["www-authenticate"], "Bearer");
+            let message = response.text().await.unwrap();
+            assert!(message.contains("TRANSCRIBE_API_KEY"));
+            assert!(!message.contains(TRANSCRIBE_API_KEY));
+        }
+        let response = request()
+            .bearer_auth(TRANSCRIBE_API_KEY)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
     }
 }
 
@@ -102,10 +142,14 @@ async fn rejects_unknown_models_missing_audio_and_unsupported_formats() {
 }
 
 async fn serve() -> String {
+    serve_with_api_key(None).await
+}
+
+async fn serve_with_api_key(transcribe_api_key: Option<&str>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let dictation = Dictation::new(Gemini::new(None).unwrap()).unwrap();
-    let app = router(Arc::new(dictation), openai::router());
+    let app = router_with_api_key(Arc::new(dictation), openai::router(), transcribe_api_key);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{address}")
 }

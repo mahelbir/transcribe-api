@@ -45,9 +45,34 @@ fn starts_in_english_with_only_a_port() {
     assert_eq!(settings.port, 9456);
     assert_eq!(settings.bind_address, std::net::Ipv4Addr::LOCALHOST);
     assert!(!settings.health_check);
+    assert!(settings.transcribe_api_key.is_none());
     assert!(settings.gemini_cookie_file.is_none());
     assert!(settings.gemini_cookie.is_none());
     assert_eq!(settings.language.as_str(), "en");
+}
+
+#[test]
+fn enables_api_authentication_only_with_a_nonblank_key() {
+    for api_key in ["", "   ", "test-only-secret"] {
+        let options = Options::try_parse_from([BINARY_NAME, "--port", "9456"]).unwrap();
+        let settings = Settings::resolve(options, |name| {
+            (name == "TRANSCRIBE_API_KEY").then(|| api_key.to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            settings.transcribe_api_key.as_deref(),
+            (!api_key.trim().is_empty()).then_some(api_key)
+        );
+    }
+}
+
+#[test]
+fn rejects_an_unusable_api_key_without_printing_it() {
+    let options = Options::try_parse_from([BINARY_NAME, "--port", "9456"]).unwrap();
+    let settings = Settings::resolve(options, |name| {
+        (name == "TRANSCRIBE_API_KEY").then(|| "secret\nkey".into())
+    });
+    assert!(matches!(settings, Err(message) if !message.contains("secret")));
 }
 
 #[test]

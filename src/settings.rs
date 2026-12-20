@@ -30,6 +30,7 @@ pub struct Settings {
     pub health_check: bool,
     pub bind_address: Ipv4Addr,
     pub port: u16,
+    pub transcribe_api_key: Option<String>,
     pub gemini_cookie: Option<String>,
     pub gemini_cookie_file: Option<PathBuf>,
     pub language: Language,
@@ -75,6 +76,12 @@ impl Settings {
                 .map_err(|_| "PORT must be an integer from 1 to 65535.")?,
         };
         let optional = |name: &str| setting(name).filter(|entry| !entry.trim().is_empty());
+        let transcribe_api_key = optional("TRANSCRIBE_API_KEY");
+        if let Some(api_key) = &transcribe_api_key
+            && !api_key.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err("TRANSCRIBE_API_KEY must contain printable ASCII without spaces.");
+        }
         let (gemini_cookie, gemini_cookie_file) = if let Some(path) = options.gemini_cookie_file {
             (None, Some(path))
         } else {
@@ -89,6 +96,7 @@ impl Settings {
             health_check: options.health_check,
             bind_address: options.bind_address,
             port: port.get(),
+            transcribe_api_key,
             gemini_cookie,
             gemini_cookie_file,
             language,

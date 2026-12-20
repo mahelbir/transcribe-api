@@ -6,6 +6,7 @@ services:
     restart: unless-stopped
     environment:
       PORT: "${PORT:?PORT is required}"
+      TRANSCRIBE_API_KEY:
       DICTATION_LANGUAGE:
       GEMINI_COOKIE:
     init: true
