@@ -8,7 +8,6 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use bytes::Bytes;
 use flate2::{Compression, write::GzEncoder};
 use std::{
     collections::HashMap,
@@ -28,6 +27,7 @@ enum Reply {
     Recording(&'static str),
     Gzip,
     Gap,
+    Oversized,
     Denied,
     KeyRejected,
     TerminationFailed,
@@ -168,7 +168,11 @@ async fn fixture(
         replies.upload_finished.notified().await;
         let reply = r#"[[1,["noop"]],[2,["yo/kBCUKIxohGh8KC0ZpcnN0IHBhcnQuYhDiloFmaXJzdCDiloFwYXJ0"]],[3,["close"]]]"#;
         let reply = if matches!(response, Reply::Gap) { r#"[[1,["noop"]],[3,["close"]]]"# } else { reply };
-        let frame = format!("{}\n{reply}", reply.len());
+        let mut frame = format!("{}\n{reply}", reply.len());
+        if matches!(response, Reply::Oversized) {
+            let padding = format!("[{}]", " ".repeat(3 * 1024 * 1024));
+            frame = format!("{}\n{padding}", padding.len()).repeat(3) + &frame;
+        }
         if !matches!(response, Reply::Gzip) {
             return ([("content-encoding","identity")],frame.into_bytes());
         }
@@ -310,14 +314,16 @@ async fn sends_config_audio_and_finish_and_reads_the_channel() {
 }
 
 #[tokio::test]
-async fn rejects_a_gap_in_the_server_response_sequence() {
-    let (provider, received) = fixture(Reply::Gap, None, "en").await;
-    let mut transcript = Transcript::default();
-    let outcome = provider
-        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
-        .await;
-    assert_eq!(outcome, Err(Failure::Upstream));
-    received.assert_complete();
+async fn rejects_incomplete_or_oversized_replies_and_closes_the_channel() {
+    for reply in [Reply::Gap, Reply::Oversized] {
+        let (provider, received) = fixture(reply, None, "en").await;
+        let mut transcript = Transcript::default();
+        let outcome = provider
+            .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+            .await;
+        assert_eq!(outcome, Err(Failure::Upstream));
+        received.assert_complete();
+    }
 }
 
 #[tokio::test]

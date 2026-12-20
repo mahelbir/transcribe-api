@@ -6,6 +6,7 @@ mod tests;
 
 use std::{path::Path, time::Duration};
 
+use bytes::Bytes;
 use reqwest::{
     Client, Method, Response, StatusCode,
     header::{
@@ -26,6 +27,7 @@ use crate::{
 use protocol::Frames;
 use session::Session;
 
+const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const MODEL_SMART: &str = "gemini-smart";
 const MODEL_NATURAL: &str = "gemini-natural";
 const MODEL_DETAILED: &str = "gemini-detailed";
@@ -85,6 +87,25 @@ fn check_response(response: Response) -> Result<Response, Failure> {
     Ok(response)
 }
 
+async fn read_chunk(
+    response: &mut Response,
+    bytes_left: &mut usize,
+) -> Result<Option<Bytes>, Failure> {
+    let chunk = response.chunk().await.map_err(transport_error)?;
+    if let Some(chunk) = &chunk {
+        *bytes_left = bytes_left
+            .checked_sub(chunk.len())
+            .ok_or(Failure::Upstream)?;
+    }
+    Ok(chunk)
+}
+
+async fn discard_response(mut response: Response) -> Result<(), Failure> {
+    let mut bytes_left = RESPONSE_LIMIT;
+    while read_chunk(&mut response, &mut bytes_left).await?.is_some() {}
+    Ok(())
+}
+
 impl Gemini {
     fn client_builder() -> reqwest::ClientBuilder {
         Client::builder()
@@ -125,10 +146,8 @@ impl Gemini {
         }
         let mut response = send(self.client.get(&self.web_url)).await?;
         let mut page = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            if page.len() + chunk.len() > 8 * 1024 * 1024 {
-                return Err(Failure::Upstream);
-            }
+        let mut bytes_left = RESPONSE_LIMIT;
+        while let Some(chunk) = read_chunk(&mut response, &mut bytes_left).await? {
             page.extend_from_slice(&chunk);
         }
         let web_key = session::web_key(std::str::from_utf8(&page).map_err(|_| Failure::Upstream)?)?;
@@ -212,7 +231,7 @@ impl Gemini {
         if !preflight.status().is_success() {
             return Err(response_error(preflight.status()));
         }
-        preflight.bytes().await.map_err(transport_error)?;
+        discard_response(preflight).await?;
         let response = opening(ChannelRequest::Open)
             .headers(headers)
             .form(&[("count", "0")])
@@ -339,13 +358,14 @@ impl Channel<'_> {
                     ]),
             )
             .await?;
-            response.bytes().await.map_err(transport_error)?;
+            discard_response(response).await?;
         }
         Ok(())
     }
 
     async fn receive(&self, transcript: &mut Transcript) -> Result<(), Failure> {
         let mut ack = 0;
+        let mut bytes_left = RESPONSE_LIMIT;
         loop {
             let previous = ack;
             let mut response = send(
@@ -355,7 +375,7 @@ impl Channel<'_> {
             )
             .await?;
             let mut frames = Frames::default();
-            while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            while let Some(chunk) = read_chunk(&mut response, &mut bytes_left).await? {
                 frames.feed(&chunk);
                 while let Some(frame) = frames.read()? {
                     for entry in frame.as_array().ok_or(Failure::Upstream)? {
