@@ -65,9 +65,6 @@ When the launcher prints the API URL, paste it into your app.
 Check the server without contacting a dictation provider.
 `http://127.0.0.1:7718/health`
 
-If you set `TRANSCRIBE_API_KEY`, send `Authorization: Bearer <key>` with
-every request, including health checks.
-
 ## Configuration
 
 | `.env` variable      | Description                                                                          |

@@ -18,16 +18,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = settings::Settings::load()?;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
     if options.health_check {
-        let mut request = reqwest::Client::builder()
+        let response = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()?
-            .get(format!("http://{address}/health"));
-        if let Some(api_key) = &options.transcribe_api_key {
-            request = request.bearer_auth(api_key);
-        }
-        let response = request.send().await?;
+            .get(format!("http://{address}/health"))
+            .send()
+            .await?;
         if !response.status().is_success() {
             return Err("Local health check failed".into());
         }

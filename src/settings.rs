@@ -13,6 +13,8 @@ use transcribe_api::dictation::{LANGUAGE_DEFAULT, Language, parse_language};
 #[cfg(test)]
 mod tests;
 
+const TRANSCRIBE_API_KEY: &str = "TRANSCRIBE_API_KEY";
+
 #[derive(Parser)]
 #[command(version, about = "Local dictation server")]
 struct Options {
@@ -45,6 +47,9 @@ fn read_settings(reader: impl Read) -> Result<HashMap<String, String>, &'static 
 impl Settings {
     pub fn load() -> Result<Self, &'static str> {
         let options = Options::parse();
+        if let Err(env::VarError::NotUnicode(_)) = env::var(TRANSCRIBE_API_KEY) {
+            return Err("TRANSCRIBE_API_KEY must be valid UTF-8.");
+        }
         let file = match File::open(".env") {
             Ok(reader) => read_settings(reader)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => HashMap::new(),
@@ -76,7 +81,7 @@ impl Settings {
                 .map_err(|_| "PORT must be an integer from 1 to 65535.")?,
         };
         let optional = |name: &str| setting(name).filter(|entry| !entry.trim().is_empty());
-        let transcribe_api_key = optional("TRANSCRIBE_API_KEY");
+        let transcribe_api_key = optional(TRANSCRIBE_API_KEY);
         if let Some(api_key) = &transcribe_api_key
             && !api_key.bytes().all(|byte| byte.is_ascii_graphic())
         {

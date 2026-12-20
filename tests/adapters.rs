@@ -16,7 +16,7 @@ use transcribe_api::{
         Dictation, DictationError, LANGUAGE_DEFAULT, Provider, Recording, Transcript,
         parse_language,
     },
-    openai, router,
+    openai, router, router_with_api_key,
 };
 
 struct OtherProvider;
@@ -233,12 +233,51 @@ async fn transcribe_demo(
 }
 
 async fn serve_shared(dictation: Arc<Dictation>) -> String {
+    serve_app(router(dictation, api_formats())).await
+}
+
+fn api_formats() -> Router<Arc<Dictation>> {
     let alternate = Router::new().route("/demo/v1/audio/transcriptions", post(transcribe_demo));
-    let app = router(dictation, openai::router().merge(alternate));
+    openai::router().merge(alternate)
+}
+
+async fn serve_app(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn authenticates_all_formats_but_limits_null_origin_to_openai() {
+    let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
+    let api_key = "test-only-key";
+    let base = serve_app(router_with_api_key(dictation, api_formats(), Some(api_key))).await;
+    let client = Client::new();
+    let demo = || client.post(format!("{base}/demo/v1/audio/transcriptions"));
+    assert_eq!(demo().send().await.unwrap().status(), 401);
+    let forbidden = demo()
+        .bearer_auth(api_key)
+        .header("origin", "null")
+        .body("sample")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 403);
+    let response = client
+        .post(format!("{base}/openai/v1/audio/transcriptions"))
+        .bearer_auth(api_key)
+        .header("origin", "null")
+        .multipart(multipart::Form::new().text("file", "sample"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["access-control-allow-origin"], "null");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"text":"Tomorrow."})
+    );
 }
 
 #[tokio::test]
