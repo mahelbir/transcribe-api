@@ -61,8 +61,8 @@ fn transport_error(error: reqwest::Error) -> Failure {
     }
 }
 
-fn response_error(status: StatusCode) -> Failure {
-    match status {
+fn response_error(http_status: StatusCode) -> Failure {
+    match http_status {
         StatusCode::TOO_MANY_REQUESTS => Failure::RateLimited,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Authentication,
         _ => Failure::Upstream,
@@ -141,9 +141,6 @@ impl Gemini {
         if kind == ChannelRequest::Preflight {
             return request;
         }
-        // X-Browser-Validation — no browser validation data is available.
-        // X-Client-Data — no Chrome experiment assignments are available.
-        // X-Sec-CH-UA-Not-A-Border — no verified source for this Chrome-specific field.
         request
             .header("x-browser-channel", "stable")
             .header("x-browser-copyright", "Copyright 2026 Google LLC. All Rights Reserved.")

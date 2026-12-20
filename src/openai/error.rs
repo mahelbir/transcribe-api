@@ -16,9 +16,9 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    pub const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+    pub const fn new(http_status: StatusCode, code: &'static str, message: &'static str) -> Self {
         Self {
-            status,
+            status: http_status,
             code,
             message,
             param: None,
@@ -101,7 +101,7 @@ impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let category = match self.status {
             StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
-            status if status.is_client_error() => "invalid_request_error",
+            http_status if http_status.is_client_error() => "invalid_request_error",
             _ => "server_error",
         };
         (

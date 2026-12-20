@@ -117,11 +117,11 @@ impl Session {
 pub fn web_key(page: &str) -> Result<String, DictationError> {
     page.split_once("\"VVlN6d\":\"")
         .and_then(|(_, fields)| fields.split_once('"'))
-        .map(|(key, _)| key)
-        .filter(|key| {
-            key.len() == 39
-                && key.starts_with("AIza")
-                && key
+        .map(|(web_key, _)| web_key)
+        .filter(|web_key| {
+            web_key.len() == 39
+                && web_key.starts_with("AIza")
+                && web_key
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         })

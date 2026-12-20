@@ -314,7 +314,7 @@ async fn maps_provider_limits_and_only_advertises_available_models() {
         .unwrap();
     assert_eq!(models["data"].as_array().unwrap().len(), 2);
     assert_eq!(models["data"][0]["id"], "other-provider-clean");
-    for (model, status) in [("other-words", 400), ("whisper-1", 429)] {
+    for (model, expected_status) in [("other-words", 400), ("whisper-1", 429)] {
         let response = client
             .post(format!("{base}/openai/v1/audio/transcriptions"))
             .multipart(
@@ -325,7 +325,7 @@ async fn maps_provider_limits_and_only_advertises_available_models() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), status);
+        assert_eq!(response.status(), expected_status);
         assert!(response.json::<Value>().await.unwrap()["error"]["message"].is_string());
     }
 }
