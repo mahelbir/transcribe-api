@@ -262,6 +262,7 @@ async fn serves_one_provider_through_two_independent_formats() {
             multipart::Form::new()
                 .text("model", "other-provider-natural")
                 .text("response_format", "text")
+                .text("temperature", "0.00e-4")
                 .text("language", "en-US")
                 .part("file", multipart::Part::bytes(b"sample".to_vec())),
         )

@@ -25,6 +25,13 @@ pub struct TranscriptionRequest {
     pub plain_text: bool,
 }
 
+fn is_zero_temperature(temperature: &str) -> bool {
+    let mantissa = temperature
+        .split_once(['e', 'E'])
+        .map_or(temperature, |(mantissa, _)| mantissa);
+    temperature.parse::<f32>() == Ok(0.0) && !mantissa.contains(|digit| matches!(digit, '1'..='9'))
+}
+
 impl TranscriptionRequest {
     pub async fn parse(mut form: Multipart, models: &[Model]) -> Result<Self, Failure> {
         let mut model = None;
@@ -74,7 +81,7 @@ impl TranscriptionRequest {
                 }
                 ("response_format", "text") => plain_text = true,
                 ("response_format", "json") | ("stream", "false" | "0") | ("prompt", "") => {}
-                ("temperature", n) if n.parse::<f32>() == Ok(0.0) => {}
+                ("temperature", temperature) if is_zero_temperature(temperature) => {}
                 _ => return Err(Failure::invalid(name, "Unsupported transcription option.")),
             }
         }

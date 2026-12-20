@@ -83,6 +83,10 @@ async fn rejects_unknown_models_missing_audio_and_unsupported_formats() {
             "response_format",
         ),
         (multipart::Form::new().text("stream", "true"), "stream"),
+        (
+            multipart::Form::new().text("temperature", "1e-1000"),
+            "temperature",
+        ),
         (multipart::Form::new().text("file", ""), "file"),
         (
             multipart::Form::new().text("file", "a").text("file", "b"),
