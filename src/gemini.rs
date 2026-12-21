@@ -17,7 +17,7 @@ use reqwest::{
 };
 use tokio::{
     sync::Mutex,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 
 use crate::{
@@ -31,6 +31,13 @@ const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const MODEL_SMART: &str = "gemini-smart";
 const MODEL_NATURAL: &str = "gemini-natural";
 const MODEL_DETAILED: &str = "gemini-detailed";
+const UPLOAD_RID_FIRST: usize = 10001;
+
+struct Clip<'a> {
+    recognizer: &'a str,
+    webm: &'a [u8],
+    upload_duration: Duration,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChannelRequest {
@@ -281,8 +288,7 @@ impl Gemini {
 
     async fn transcribe_clip(
         &self,
-        webm: &[u8],
-        recognizer: &str,
+        clip: Clip<'_>,
         language: &str,
         transcript: &mut Transcript,
     ) -> Result<(), Failure> {
@@ -290,13 +296,12 @@ impl Gemini {
         let channel = timeout_at(deadline, self.open_channel(language))
             .await
             .map_err(|_| Failure::Timeout)??;
-        let config = protocol::settings(recognizer, language);
-        let mut next_rid = 10001;
+        let mut next_rid = UPLOAD_RID_FIRST;
         let transfer = timeout_at(deadline, async {
             tokio::try_join!(
                 biased;
                 channel.receive(transcript),
-                channel.upload(config, webm, &mut next_rid)
+                channel.upload(clip, &mut next_rid)
             )
         })
         .await;
@@ -336,31 +341,38 @@ impl Channel<'_> {
             .await;
     }
 
-    async fn upload(
-        &self,
-        config: String,
-        webm: &[u8],
-        next_rid: &mut usize,
-    ) -> Result<(), Failure> {
-        let messages = std::iter::once(config)
-            .chain(webm.chunks(24_000).map(protocol::audio_chunk))
-            .chain(std::iter::once(protocol::FINISH.to_owned()));
-        for (offset, message) in messages.enumerate() {
-            let rid = *next_rid;
-            *next_rid += 1;
-            let response = send(
-                self.request(ChannelRequest::Upload, &rid.to_string())
-                    .query(&[("AID", "0")])
-                    .form(&[
-                        ("count", "1"),
-                        ("ofs", &offset.to_string()),
-                        ("req0___data__", &message),
-                    ]),
-            )
-            .await?;
-            discard_response(response).await?;
+    async fn send_upload(&self, message: &str, next_rid: &mut usize) -> Result<(), Failure> {
+        let rid = *next_rid;
+        *next_rid += 1;
+        let offset = rid - UPLOAD_RID_FIRST;
+        let response = send(
+            self.request(ChannelRequest::Upload, &rid.to_string())
+                .query(&[("AID", "0")])
+                .form(&[
+                    ("count", "1"),
+                    ("ofs", &offset.to_string()),
+                    ("req0___data__", message),
+                ]),
+        )
+        .await?;
+        discard_response(response).await
+    }
+
+    async fn upload(&self, clip: Clip<'_>, next_rid: &mut usize) -> Result<(), Failure> {
+        let config = protocol::settings(clip.recognizer, self.language);
+        let upload_start = Instant::now();
+        self.send_upload(&config, next_rid).await?;
+        let mut webm_sent = 0;
+        for chunk in clip.webm.chunks(24_000) {
+            webm_sent += chunk.len();
+            if !clip.upload_duration.is_zero() {
+                let progress = webm_sent as f64 / clip.webm.len() as f64;
+                sleep_until(upload_start + clip.upload_duration.mul_f64(progress)).await;
+            }
+            self.send_upload(&protocol::audio_chunk(chunk), next_rid)
+                .await?;
         }
-        Ok(())
+        self.send_upload(protocol::FINISH, next_rid).await
     }
 
     async fn receive(&self, transcript: &mut Transcript) -> Result<(), Failure> {
@@ -419,9 +431,21 @@ impl Provider for Gemini {
             word_parts,
             ..Transcript::default()
         };
-        for part in audio::split_pcm(pcm) {
+        let smart = recording.model == MODEL_SMART;
+        let clip_seconds = if smart { 180 } else { 30 };
+        for part in audio::split_pcm(pcm, clip_seconds) {
+            let upload_duration = if smart {
+                Duration::from_secs_f64(part.len() as f64 / audio::BYTES_PER_SECOND as f64) / 4
+            } else {
+                Duration::ZERO
+            };
             let webm = audio::encode_webm(part).await?;
-            self.transcribe_clip(&webm, recognizer, &recording.language, &mut transcript)
+            let clip = Clip {
+                recognizer,
+                webm: &webm,
+                upload_duration,
+            };
+            self.transcribe_clip(clip, &recording.language, &mut transcript)
                 .await?;
         }
         Ok(transcript)

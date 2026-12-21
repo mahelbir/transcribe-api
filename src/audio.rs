@@ -13,9 +13,8 @@ use crate::dictation::DictationError as Failure;
 mod tests;
 
 pub const SAMPLE_RATE: u32 = 16_000;
-const BYTES_PER_SECOND: usize = SAMPLE_RATE as usize * 2;
+pub const BYTES_PER_SECOND: usize = SAMPLE_RATE as usize * 2;
 const MAX_SECONDS: usize = 1800;
-const CLIP_BYTES: usize = 30 * BYTES_PER_SECOND;
 const CONFIG_ERROR: Failure = Failure::Unavailable;
 
 fn create_ffmpeg_command() -> Command {
@@ -100,12 +99,13 @@ pub async fn decode_audio(audio: Bytes) -> Result<Bytes, Failure> {
     Ok(pcm)
 }
 
-pub fn split_pcm(mut pcm: Bytes) -> Vec<Bytes> {
+pub fn split_pcm(mut pcm: Bytes, clip_seconds: usize) -> Vec<Bytes> {
     let mut parts = Vec::new();
     const WINDOW: usize = BYTES_PER_SECOND / 20;
-    const SEARCH: usize = CLIP_BYTES - 5 * BYTES_PER_SECOND;
-    while pcm.len() > CLIP_BYTES {
-        let (quietest, _) = pcm[SEARCH..CLIP_BYTES]
+    let clip_bytes = clip_seconds * BYTES_PER_SECOND;
+    let search_start = clip_bytes - 5 * BYTES_PER_SECOND;
+    while pcm.len() > clip_bytes {
+        let (quietest, _) = pcm[search_start..clip_bytes]
             .as_chunks::<WINDOW>()
             .0
             .iter()
@@ -119,7 +119,7 @@ pub fn split_pcm(mut pcm: Bytes) -> Vec<Bytes> {
                     .sum::<u32>()
             })
             .unwrap();
-        parts.push(pcm.split_to(SEARCH + quietest * WINDOW + WINDOW / 2));
+        parts.push(pcm.split_to(search_start + quietest * WINDOW + WINDOW / 2));
     }
     parts.push(pcm);
     parts

@@ -21,9 +21,20 @@ Choose `gemini-natural` to keep the correction itself.
 ## Recordings
 
 Upload up to 30 minutes of WAV, WebM, M4A, MP4, MP3, FLAC, AAC or Ogg audio.
-For recordings over 30 seconds, the server splits the audio at quieter
-points every 25 to 30 seconds and transcribes the parts in order.
+
+`gemini-smart` keeps up to three minutes of speech in one dictation session.
+Gemini can apply spoken corrections within a session, but it may miss some.
+The server sends up to four seconds of audio per second on average.
+Allow at least 45 seconds for a three-minute recording, plus time for
+conversion and Gemini's reply.
+
+The server splits longer recordings at the quietest point in the last
+five seconds of each three-minute window.
+`gemini-natural` and `gemini-detailed` use 30-second windows.
 A cut can split a word.
+Each part starts a new session, so a correction in one part can't
+change the transcript of an earlier part.
+The server joins the transcripts in order.
 
 ## Optional Google session
 

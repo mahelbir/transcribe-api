@@ -20,11 +20,17 @@ use std::{
 use tokio::{net::TcpListener, sync::Notify};
 
 const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
+const CLIP_NATURAL: Clip<'_> = Clip {
+    recognizer: RECOGNIZER_NATURAL,
+    webm: b"audio",
+    upload_duration: Duration::ZERO,
+};
 
 #[derive(Clone, Copy)]
 enum Reply {
     Plain,
     Recording(&'static str),
+    SmartRecording,
     Gzip,
     Gap,
     Oversized,
@@ -39,7 +45,7 @@ struct ChannelRequests {
     key_fetches: AtomicUsize,
     preflights: AtomicUsize,
     openings: AtomicUsize,
-    uploads: AtomicUsize,
+    upload_times: std::sync::Mutex<Vec<Instant>>,
     upload_finished: Notify,
     terminations: AtomicUsize,
 }
@@ -48,7 +54,7 @@ impl ChannelRequests {
     fn assert_complete(&self) {
         assert_eq!(self.preflights.load(Ordering::SeqCst), 1);
         assert_eq!(self.openings.load(Ordering::SeqCst), 1);
-        assert_eq!(self.uploads.load(Ordering::SeqCst), 3);
+        assert_eq!(self.upload_times.lock().unwrap().len(), 3);
         assert_eq!(self.terminations.load(Ordering::SeqCst), 1);
     }
 }
@@ -148,19 +154,29 @@ async fn fixture(
             let body = r#"[[0,["c","session","",8,15,30000]]]"#;
             return ([("x-http-session-id","sample")],format!("{}\n{body}",body.len()));
         }
-        let index = uploads.uploads.fetch_add(1,Ordering::SeqCst);
+        let index = {
+            let mut upload_times = uploads.upload_times.lock().unwrap();
+            upload_times.push(Instant::now());
+            upload_times.len() - 1
+        };
         assert_eq!(fields["ofs"],index.to_string());
         let payload = &fields["req0___data__"];
         match (index, response) {
+            (0, Reply::SmartRecording) => {
+                assert_eq!(payload, &protocol::settings("beyond-a2a-recognizer", language));
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(44)).await;
+                tokio::time::resume();
+            }
             (0, Reply::Recording(recognizer)) => assert_eq!(payload, &protocol::settings(recognizer, language)),
             (0, _) if language == "en-US" => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEJEgcKBWVuLVVT4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwEUCgdSBWVuLVVTKAHAAgHIAgGgAwE="),
             (0, _) => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEGEgQKAmVu4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwERCgRSAmVuKAHAAgHIAgGgAwE="),
-            (1, Reply::Recording(_)) => assert!(!payload.is_empty()),
+            (1, Reply::Recording(_)) | (_, Reply::SmartRecording) => assert!(!payload.is_empty()),
             (1, _) => assert_eq!(payload, "6o6PAQcKBWF1ZGlv"),
             (2, _) => assert_eq!(payload, "GAE="),
             _ => panic!("unexpected upload"),
         }
-        if index == 2 {
+        if payload == "GAE=" {
             uploads.upload_finished.notify_one();
         }
         ([("content-type","text/plain")],"7\n[1,2,3]".to_owned())
@@ -222,8 +238,9 @@ async fn fixture(
             if terminate {
                 assert_eq!(request.method(), reqwest::Method::POST);
                 assert!(query.split('&').any(|pair| pair == "SID=session"));
-                assert!(query.split('&').any(|pair| pair == "RID=10004"));
-                assert_eq!(requests.uploads.load(Ordering::SeqCst), 3);
+                let uploads = requests.upload_times.lock().unwrap().len();
+                let rid = format!("RID={}", 10001 + uploads);
+                assert!(query.split('&').any(|pair| pair == rid));
                 requests.terminations.fetch_add(1, Ordering::SeqCst);
                 if matches!(response, Reply::TerminationDelayed) {
                     std::future::pending::<()>().await;
@@ -251,6 +268,39 @@ async fn fixture(
     provider.endpoint = format!("http://{address}/");
     provider.web_url = format!("http://{address}/app");
     (provider, received)
+}
+
+#[tokio::test]
+async fn transcribes_three_minutes_with_one_smart_session() {
+    let audio = audio::encode_webm(Bytes::from(vec![0; 180 * 32000]))
+        .await
+        .unwrap();
+    let webm_bytes = audio.len();
+    let (provider, received) = fixture(Reply::SmartRecording, None, "en").await;
+    let transcript = provider
+        .transcribe(Recording {
+            audio,
+            model: MODEL_SMART,
+            language: "en".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(transcript.text, "First part.");
+    assert_eq!(received.openings.load(Ordering::SeqCst), 1);
+    assert_eq!(received.terminations.load(Ordering::SeqCst), 1);
+    let upload_times = received.upload_times.lock().unwrap();
+    let packets = webm_bytes.div_ceil(24_000);
+    assert!(packets > 1);
+    assert_eq!(upload_times.len(), packets + 2);
+    let last = upload_times[packets] - upload_times[0];
+    let finish = upload_times[packets + 1] - upload_times[packets];
+    let tolerance = Duration::from_millis(500);
+    assert!(
+        last.abs_diff(Duration::from_secs(45)) < tolerance,
+        "{last:?}"
+    );
+    assert!(finish < tolerance, "{finish:?}");
 }
 
 #[tokio::test]
@@ -287,16 +337,16 @@ async fn refreshes_a_rejected_web_key_on_the_next_request_without_replaying_audi
     let (provider, received) = fixture(Reply::KeyRejected, None, "en").await;
     let mut transcript = Transcript::default();
     let first = provider
-        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
         .await;
     assert_eq!(first, Err(Failure::Authentication));
-    assert_eq!(received.uploads.load(Ordering::SeqCst), 0);
+    assert!(received.upload_times.lock().unwrap().is_empty());
     provider
-        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
         .await
         .unwrap();
     assert_eq!(received.key_fetches.load(Ordering::SeqCst), 2);
-    assert_eq!(received.uploads.load(Ordering::SeqCst), 3);
+    assert_eq!(received.upload_times.lock().unwrap().len(), 3);
     assert_eq!(transcript.text, "First part.");
 }
 
@@ -305,7 +355,7 @@ async fn sends_config_audio_and_finish_and_reads_the_channel() {
     let (provider, received) = fixture(Reply::Plain, None, "en").await;
     let mut transcript = Transcript::default();
     provider
-        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
         .await
         .unwrap();
     assert_eq!(transcript.text, "First part.");
@@ -319,7 +369,7 @@ async fn rejects_incomplete_or_oversized_replies_and_closes_the_channel() {
         let (provider, received) = fixture(reply, None, "en").await;
         let mut transcript = Transcript::default();
         let outcome = provider
-            .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+            .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
             .await;
         assert_eq!(outcome, Err(Failure::Upstream));
         received.assert_complete();
@@ -333,7 +383,7 @@ async fn uses_the_captured_user_agent_with_an_explicit_session() {
     let (provider, received) = fixture(Reply::Gzip, Some(file.path()), "en").await;
     let mut transcript = Transcript::default();
     provider
-        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
         .await
         .unwrap();
     received.assert_complete();
@@ -344,7 +394,7 @@ async fn preserves_the_regional_language_and_decodes_gzip() {
     let (provider, _) = fixture(Reply::Gzip, None, "en-US").await;
     let mut transcript = Transcript::default();
     provider
-        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en-US", &mut transcript)
+        .transcribe_clip(CLIP_NATURAL, "en-US", &mut transcript)
         .await
         .unwrap();
     assert_eq!(transcript.text, "First part.");
@@ -355,12 +405,12 @@ async fn stops_before_opening_a_channel_when_preflight_fails() {
     let (provider, received) = fixture(Reply::Denied, None, "en").await;
     let mut transcript = Transcript::default();
     let outcome = provider
-        .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
         .await;
     assert_eq!(outcome, Err(Failure::Authentication));
     assert_eq!(received.preflights.load(Ordering::SeqCst), 1);
     assert_eq!(received.openings.load(Ordering::SeqCst), 0);
-    assert_eq!(received.uploads.load(Ordering::SeqCst), 0);
+    assert!(received.upload_times.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -369,7 +419,7 @@ async fn keeps_the_transcript_when_termination_fails_or_times_out() {
         let (provider, received) = fixture(reply, None, "en").await;
         let mut transcript = Transcript::default();
         provider
-            .transcribe_clip(b"audio", RECOGNIZER_NATURAL, "en", &mut transcript)
+            .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
             .await
             .unwrap();
         assert_eq!(transcript.text, "First part.");

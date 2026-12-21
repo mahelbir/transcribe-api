@@ -62,7 +62,9 @@ It overrides the [model's language suffix](../../README.md#language-selection).
 ## Limits
 
 - Send one file up to 25 MiB per `multipart/form-data` request.
-  Uploads time out after 60 seconds.
+  The server allows 60 seconds to receive the upload.
+  Set your client's timeout to allow for
+  [transcription time](../providers/gemini.md#recordings) as well.
 - New uploads return HTTP 429 while both transcription slots are busy.
 - Leave `prompt` empty and omit `temperature` or set it to zero.
 - No streaming, subtitles, timestamps or speaker labels.
