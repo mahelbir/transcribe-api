@@ -21,16 +21,17 @@ start_docker() {
 }
 
 find_local_server() {
-  [[ -x "$server_path" ]] || return 0
+  local server_name="${server_path##*/}"
   if [[ -d /proc/self ]]; then
-    local process_path process_pid
-    for process_path in /proc/[0-9]*/exe; do
-      [[ "$process_path" -ef "$server_path" ]] || continue
-      process_pid="${process_path%/exe}"
-      printf '%s\n' "${process_pid##*/}"
+    local process_dir process_name
+    for process_dir in /proc/[0-9]*; do
+      [[ "$process_dir/cwd" -ef "$PWD" ]] || continue
+      IFS= read -r process_name 2>/dev/null < "$process_dir/comm" || continue
+      [[ "$process_name" == "$server_name" ]] || continue
+      printf '%s\n' "${process_dir##*/}"
     done
   else
-    lsof -nP -a -c transcribe-api -d txt -t "$server_path" || true
+    lsof -nP -a -c "/^${server_name}$/" -d cwd -t "$PWD" || true
   fi
 }
 
