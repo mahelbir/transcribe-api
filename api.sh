@@ -35,6 +35,41 @@ find_local_server() {
   fi
 }
 
+find_service() {
+  printf 'gui/%s/transcribe-api.%s\n' "$UID" "$(cksum <<< "$PWD" | cut -d ' ' -f 1)"
+}
+
+remove_service() {
+  launchctl bootout "$(find_service)" 2>/dev/null || true
+}
+
+start_service() (
+  set -e
+  service_target="$(find_service)"
+  service_dir="$(mktemp -d)"
+  trap 'rm -rf "$service_dir"' EXIT
+  service_file="$service_dir/server.plist"
+  service_settings=(
+    "Label=${service_target##*/}"
+    "Program=$server_path"
+    "WorkingDirectory=$PWD"
+    "StandardOutPath=$PWD/$server_log"
+    "StandardErrorPath=$PWD/$server_log"
+    "ProcessType=Interactive"
+  )
+  for variable in $(compgen -e); do
+    service_settings+=("EnvironmentVariables.$variable=${!variable}")
+  done
+  plutil -create xml1 "$service_file"
+  plutil -insert EnvironmentVariables -dictionary "$service_file"
+  for setting in "${service_settings[@]}"; do
+    plutil -insert "${setting%%=*}" -string "${setting#*=}" "$service_file"
+  done
+  remove_service
+  launchctl bootstrap "${service_target%/*}" "$service_file"
+  launchctl kickstart -p "$service_target"
+)
+
 stop_server() {
   local server_pid server_pids attempt docker_server docker_env=.env
   server_pids="$(find_local_server)"
@@ -49,6 +84,7 @@ stop_server() {
         fail "Shutdown requested. The server is still running."
       fi
     done
+    remove_service
     printf 'Local server stopped.\n'
   elif docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     [[ -f "$docker_env" ]] || docker_env=.env.example
@@ -66,12 +102,17 @@ stop_server() {
 start_background() {
   local server_pid attempt server_log=target/transcribe-api.log
   umask 077
-  {
-    nohup "$server_path" &
-    server_pid=$!
-  } </dev/null >"$server_log" 2>&1
+  if [[ "$(launchctl managername 2>/dev/null)" == Aqua ]]; then
+    : >"$server_log"
+    server_pid="$(start_service)"
+  else
+    {
+      nohup "$server_path" &
+      server_pid=$!
+    } </dev/null >"$server_log" 2>&1
+  fi
   for ((attempt = 0; attempt < 100; attempt++)); do
-    if ! kill -0 "$server_pid" 2>/dev/null; then
+    if ! kill -0 "$server_pid" 2>/dev/null && ! ps -p "$server_pid" >/dev/null 2>&1; then
       cat "$server_log" >&2
       fail "The local server failed to start."
     fi

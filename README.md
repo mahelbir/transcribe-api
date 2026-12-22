@@ -50,6 +50,8 @@ The [launcher](#launcher) offers two local modes.
 - **Start locally (foreground)** keeps the server in your terminal.
 - **Start locally (background)** lets you close the terminal once the
   server is ready. Output goes to `target/transcribe-api.log`.
+  On macOS, you can also quit the terminal app. The server runs until you
+  stop it or log out.
   On Windows, errors go to `target/transcribe-api.err`.
 
 ### Launcher
