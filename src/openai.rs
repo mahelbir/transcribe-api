@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 mod error;
 mod request;
 
-use crate::dictation::Dictation;
+use crate::dictation::{Dictation, DictationError};
 use error::Failure;
 use request::TranscriptionRequest;
 
@@ -20,9 +21,16 @@ const MODELS_PATH: &str = "/models";
 const TRANSCRIPTIONS_PATH: &str = "/audio/transcriptions";
 
 pub fn router() -> Router<Arc<Dictation>> {
+    router_with_shutdown(CancellationToken::new())
+}
+
+pub fn router_with_shutdown(shutdown: CancellationToken) -> Router<Arc<Dictation>> {
     let routes = Router::new()
         .route(MODELS_PATH, get(list_models))
-        .route(TRANSCRIPTIONS_PATH, post(transcribe))
+        .route(
+            TRANSCRIPTIONS_PATH,
+            post(transcribe).layer(Extension(shutdown)),
+        )
         .layer(DefaultBodyLimit::disable());
     Router::new().nest(BASE_PATH, routes)
 }
@@ -38,10 +46,14 @@ async fn list_models(State(dictation): State<Arc<Dictation>>) -> Json<Value> {
 
 async fn transcribe(
     State(dictation): State<Arc<Dictation>>,
+    Extension(shutdown): Extension<CancellationToken>,
     form: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, Failure> {
     let form = form.map_err(|_| Failure::invalid("file", "Expected multipart/form-data."))?;
-    let request = TranscriptionRequest::parse(form).await?;
+    let request = shutdown
+        .run_until_cancelled(TranscriptionRequest::parse(form))
+        .await
+        .ok_or(DictationError::Unavailable)??;
     let transcript = dictation
         .transcribe(request.audio, request.model.as_deref(), request.language)
         .await?;

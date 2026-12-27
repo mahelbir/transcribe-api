@@ -183,9 +183,7 @@ async fn forwards_uploads_larger_than_25_mib_to_the_provider() {
     );
 }
 
-#[tokio::test]
-async fn accepts_an_upload_that_takes_more_than_a_minute() {
-    let base = serve_with_provider(UploadProvider, None).await;
+async fn start_upload(base: &str) -> (TcpStream, &'static str) {
     let address = base.strip_prefix("http://").unwrap();
     let mut socket = TcpStream::connect(address).await.unwrap();
     let body = "--x\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nsample\r\n--x--\r\n";
@@ -200,6 +198,13 @@ async fn accepts_an_upload_that_takes_more_than_a_minute() {
     let mut interim = [0; READY.len()];
     socket.read_exact(&mut interim).await.unwrap();
     assert_eq!(interim, READY);
+    (socket, body)
+}
+
+#[tokio::test]
+async fn accepts_an_upload_that_takes_more_than_a_minute() {
+    let base = serve_with_provider(UploadProvider, None).await;
+    let (mut socket, body) = start_upload(&base).await;
     time::pause();
     time::advance(Duration::from_secs(61)).await;
     time::resume();
@@ -208,6 +213,47 @@ async fn accepts_an_upload_that_takes_more_than_a_minute() {
     socket.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.ends_with(r#"{"text":"6"}"#), "{response}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shuts_down_while_waiting_for_an_upload() {
+    use std::process::Stdio;
+    use tokio::{io::AsyncBufReadExt, process::Command};
+
+    let directory = tempfile::tempdir().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_transcribe-api"))
+        .current_dir(directory.path())
+        .env_clear()
+        .arg("--port")
+        .arg(port.to_string())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = tokio::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let url = output.next_line().await.unwrap().unwrap();
+    let (mut socket, _) = start_upload(url.strip_suffix(openai::BASE_PATH).unwrap()).await;
+    let signal = Command::new("kill")
+        .args(["-INT", &server.id().unwrap().to_string()])
+        .status()
+        .await
+        .unwrap();
+    assert!(signal.success());
+    let exit = time::timeout(Duration::from_secs(5), server.wait())
+        .await
+        .expect("shutdown waited for the unfinished upload")
+        .unwrap();
+    assert!(exit.success());
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
 }
 
 #[tokio::test]
