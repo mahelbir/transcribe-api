@@ -375,7 +375,7 @@ async fn guards_every_api_format_and_the_health_check() {
     let client = Client::new();
     for (header, entry) in [("origin", "https://example.org"), ("host", "example.org")] {
         for request in [
-            client.get(format!("{base}/health")),
+            client.get(&base),
             client.get(format!("{base}/openai/v1/models")),
             client
                 .post(format!("{base}/demo/v1/audio/transcriptions"))

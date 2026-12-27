@@ -143,7 +143,7 @@ async fn limits_null_origin_preflights_to_authenticated_openai_methods() {
         preflight(&base, path, "POST", "authorization, x-extra"),
         preflight(&base, path, "POST", "content-type"),
         preflight(&base, path, "POST", "authorization").header("host", "example.org"),
-        preflight(&base, "/health", "GET", "authorization"),
+        preflight(&base, "/", "GET", "authorization"),
     ] {
         let response = forbidden.send().await.unwrap();
         assert_forbidden(&response);
@@ -152,9 +152,8 @@ async fn limits_null_origin_preflights_to_authenticated_openai_methods() {
 
 #[tokio::test]
 async fn keeps_health_local_and_keyless_when_api_authentication_is_enabled() {
-    let base = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
+    let health = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
     let client = Client::new();
-    let health = format!("{base}/health");
     let response = client.get(&health).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(
@@ -315,7 +314,7 @@ async fn reports_health_and_lists_gemini_models_with_the_default_first() {
     let base = serve().await;
     let client = Client::new();
     let health: Value = client
-        .get(format!("{base}/health"))
+        .get(&base)
         .send()
         .await
         .unwrap()
@@ -352,6 +351,7 @@ async fn rejects_unprefixed_api_routes_and_keeps_health_at_the_root() {
     for request in [
         client.get(format!("{base}/v1/models")),
         client.post(format!("{base}/v1/audio/transcriptions")),
+        client.get(format!("{base}/health")),
         client.get(format!("{base}/openai/v1/health")),
     ] {
         assert_eq!(request.send().await.unwrap().status(), 404);

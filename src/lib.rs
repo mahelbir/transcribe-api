@@ -16,7 +16,7 @@ use serde_json::json;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
-const HEALTH_PATH: &str = "/health";
+pub const HEALTH_PATH: &str = "/";
 
 fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     let mut entries = headers.get_all(name).iter();

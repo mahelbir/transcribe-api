@@ -69,7 +69,7 @@ When the launcher prints the API URL, paste it into your app.
 ### Health Check
 
 Check the server without contacting a dictation provider.
-`http://127.0.0.1:7718/health`
+`http://127.0.0.1:7718`
 
 ## Configuration
 
