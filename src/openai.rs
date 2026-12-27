@@ -14,7 +14,7 @@ mod request;
 
 use crate::dictation::Dictation;
 use error::Failure;
-use request::{FILE_LIMIT, TranscriptionRequest};
+use request::TranscriptionRequest;
 
 pub const BASE_PATH: &str = "/openai/v1";
 const MODELS_PATH: &str = "/models";
@@ -24,7 +24,7 @@ pub fn router() -> Router<Arc<Dictation>> {
     let routes = Router::new()
         .route(MODELS_PATH, get(list_models))
         .route(TRANSCRIPTIONS_PATH, post(transcribe))
-        .layer(DefaultBodyLimit::max(FILE_LIMIT + 64 * 1024));
+        .layer(DefaultBodyLimit::disable());
     Router::new().nest(BASE_PATH, routes)
 }
 
@@ -59,20 +59,8 @@ async fn transcribe(
     form: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, Failure> {
     let form = form.map_err(|_| Failure::invalid("file", "Expected multipart/form-data."))?;
-    let slot = dictation.reserve()?;
-    let request = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        TranscriptionRequest::parse(form),
-    )
-    .await
-    .map_err(|_| {
-        Failure::new(
-            axum::http::StatusCode::REQUEST_TIMEOUT,
-            "upload_timeout",
-            "Upload timed out.",
-        )
-    })??;
-    let transcript = slot
+    let request = TranscriptionRequest::parse(form).await?;
+    let transcript = dictation
         .transcribe(request.audio, request.model.as_deref(), request.language)
         .await?;
     if request.plain_text {

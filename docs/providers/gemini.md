@@ -20,7 +20,7 @@ Choose `gemini-natural` to keep the correction itself.
 
 ## Recordings
 
-Upload up to 30 minutes of WAV, WebM, M4A, MP4, MP3, FLAC, AAC or Ogg audio.
+Upload WAV, WebM, M4A, MP4, MP3, FLAC, AAC or Ogg audio.
 
 `gemini-smart` keeps up to three minutes of speech in one dictation session.
 Gemini can apply spoken corrections within a session, but it may miss some.

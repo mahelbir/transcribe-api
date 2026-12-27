@@ -1,11 +1,10 @@
 use std::{
     io::{self, Seek, Write},
     process::Stdio,
-    time::Duration,
 };
 
 use bytes::Bytes;
-use tokio::{process::Command, task, time::timeout};
+use tokio::{process::Command, task};
 
 use crate::dictation::DictationError as Failure;
 
@@ -14,7 +13,6 @@ mod tests;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const BYTES_PER_SECOND: usize = SAMPLE_RATE as usize * 2;
-const MAX_SECONDS: usize = 1800;
 const CONFIG_ERROR: Failure = Failure::Unavailable;
 
 fn create_ffmpeg_command() -> Command {
@@ -70,10 +68,7 @@ async fn convert(
         .args(output)
         .arg("pipe:1");
     let process = ffmpeg.spawn().map_err(|_| CONFIG_ERROR)?;
-    let converted = timeout(Duration::from_secs(60), process.wait_with_output())
-        .await
-        .map_err(|_| Failure::Timeout)?
-        .map_err(|_| CONFIG_ERROR)?;
+    let converted = process.wait_with_output().await.map_err(|_| CONFIG_ERROR)?;
     if !converted.status.success() || converted.stdout.is_empty() {
         return Err(conversion_error);
     }
@@ -81,22 +76,13 @@ async fn convert(
 }
 
 pub async fn decode_audio(audio: Bytes) -> Result<Bytes, Failure> {
-    let pcm = convert(
+    convert(
         audio,
         &["-format_whitelist", "mov,mp3,wav,flac,ogg,matroska,aac"],
-        &[
-            "-fs",
-            &(MAX_SECONDS * BYTES_PER_SECOND + 2).to_string(),
-            "-f",
-            "s16le",
-        ],
+        &["-f", "s16le"],
         Failure::InvalidAudio,
     )
-    .await?;
-    if pcm.len() > MAX_SECONDS * BYTES_PER_SECOND {
-        return Err(Failure::TooLong);
-    }
-    Ok(pcm)
+    .await
 }
 
 pub fn split_pcm(mut pcm: Bytes, clip_seconds: usize) -> Vec<Bytes> {

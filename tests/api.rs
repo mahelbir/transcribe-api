@@ -1,8 +1,16 @@
 use reqwest::{Client, Method, multipart};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use tokio::net::TcpListener;
-use transcribe_api::{dictation::Dictation, gemini::Gemini, openai, router_with_api_key};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time,
+};
+use transcribe_api::{
+    dictation::{Dictation, DictationError, Provider, Recording, Transcript},
+    gemini::Gemini,
+    openai, router_with_api_key,
+};
 
 const TRANSCRIBE_API_KEY: &str = "test-only-secret";
 const DESKTOP_ENDPOINTS: [(Method, &str); 2] = [
@@ -223,13 +231,48 @@ fn rejects_non_unicode_api_keys_instead_of_disabling_authentication() {
 }
 
 #[tokio::test]
-async fn limits_audio_size_and_returns_an_openai_error() {
-    let file = multipart::Part::bytes(vec![0; 25 * 1024 * 1024 + 1]);
-    let response = upload(multipart::Form::new().part("file", file)).await;
-    assert_eq!(response.status(), 413);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "file_too_large");
-    assert_eq!(body["error"]["param"], "file");
+async fn forwards_uploads_larger_than_25_mib_to_the_provider() {
+    let base = serve_with_provider(UploadProvider, None).await;
+    let file_size = 26 * 1024 * 1024;
+    let file = multipart::Part::bytes(vec![0; file_size]);
+    let response = Client::new()
+        .post(format!("{base}/openai/v1/audio/transcriptions"))
+        .multipart(multipart::Form::new().part("file", file))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["text"],
+        file_size.to_string()
+    );
+}
+
+#[tokio::test]
+async fn accepts_an_upload_that_takes_more_than_a_minute() {
+    let base = serve_with_provider(UploadProvider, None).await;
+    let address = base.strip_prefix("http://").unwrap();
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    let body = "--x\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nsample\r\n--x--\r\n";
+    let headers = format!(
+        "POST /openai/v1/audio/transcriptions HTTP/1.1\r\nHost: {address}\r\n\
+         Content-Type: multipart/form-data; boundary=x\r\nContent-Length: {}\r\n\
+         Expect: 100-continue\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    const READY: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut interim = [0; READY.len()];
+    socket.read_exact(&mut interim).await.unwrap();
+    assert_eq!(interim, READY);
+    time::pause();
+    time::advance(Duration::from_secs(61)).await;
+    time::resume();
+    socket.write_all(body.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with(r#"{"text":"6"}"#), "{response}");
 }
 
 #[tokio::test]
@@ -301,9 +344,27 @@ async fn serve() -> String {
 }
 
 async fn serve_with_api_key(transcribe_api_key: Option<&str>) -> String {
+    serve_with_provider(Gemini::new(None).unwrap(), transcribe_api_key).await
+}
+
+struct UploadProvider;
+
+impl Provider for UploadProvider {
+    const ID: &'static str = "upload";
+    const MODEL_DEFAULT: &'static str = "upload-size";
+
+    async fn transcribe(&self, recording: Recording) -> Result<Transcript, DictationError> {
+        Ok(Transcript {
+            text: recording.audio.len().to_string(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn serve_with_provider(provider: impl Provider, transcribe_api_key: Option<&str>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let dictation = Dictation::new(Gemini::new(None).unwrap()).unwrap();
+    let dictation = Dictation::new(provider).unwrap();
     let app = router_with_api_key(Arc::new(dictation), openai::router(), transcribe_api_key);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{address}")

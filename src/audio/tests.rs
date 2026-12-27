@@ -1,6 +1,29 @@
 use super::*;
 
 #[tokio::test]
+async fn decodes_recordings_longer_than_thirty_minutes() {
+    let encoded = create_ffmpeg_command()
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono:d=1801",
+            "-f",
+            "flac",
+            "pipe:1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(encoded.status.success());
+    let decoded = decode_audio(encoded.stdout.into()).await.unwrap();
+    let recording_bytes = 1801 * BYTES_PER_SECOND;
+    assert_eq!(decoded.len(), recording_bytes);
+}
+
+#[tokio::test]
 async fn preserves_samples_across_timestamp_gaps() {
     let encoded = create_ffmpeg_command()
         .args([
@@ -49,8 +72,8 @@ async fn reports_an_internal_pcm_encoding_failure_as_unavailable() {
     );
 }
 
-#[tokio::test]
-async fn converts_pcm_to_a_webm_opus_recording() {
+#[tokio::test(start_paused = true)]
+async fn converts_pcm_to_webm_opus_without_a_deadline() {
     let webm = encode_webm(Bytes::from(vec![0; 32000])).await.unwrap();
     assert_eq!(&webm[..4], &[0x1a, 0x45, 0xdf, 0xa3]);
     assert!(webm.windows(8).any(|part| part == b"OpusHead"));

@@ -8,9 +8,8 @@ so the local access checks cover every format.
 
 - If `.reference/` exists, check it for material relevant to the task.
 - Implement `Provider` for each dictation backend. Share one `Dictation`
-  across API formats so they enforce the same concurrency limit.
+  across API formats so they use the same providers and defaults.
   Keep model selection and language precedence in `src/dictation.rs`.
-  Reserve a slot before reading an upload to reject excess requests early.
 - Handle multipart fields, response formats, and HTTP errors in
   `src/openai.rs` and `src/openai/`.
 - Keep session and protocol handling in `src/gemini.rs` and `src/gemini/`.

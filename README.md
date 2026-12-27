@@ -16,9 +16,6 @@ transcript in the API format your app expects.
 
 ## Usage
 
-Keep the server on localhost.
-It accepts two recordings at a time.
-
 ### Docker
 
 ```bash

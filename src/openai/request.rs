@@ -6,7 +6,6 @@ use bytes::Bytes;
 use super::error::Failure;
 use crate::dictation::{Language, parse_language};
 
-pub const FILE_LIMIT: usize = 25 * 1024 * 1024;
 const FORM_FIELDS: [&str; 8] = [
     "file",
     "model",
@@ -59,9 +58,6 @@ impl TranscriptionRequest {
             }
             let content = field.bytes().await?;
             if name == "file" {
-                if content.len() > FILE_LIMIT {
-                    return Err(Failure::TOO_LARGE);
-                }
                 audio = content;
                 continue;
             }

@@ -1,7 +1,6 @@
 use std::{pin::Pin, sync::Arc};
 
 use bytes::Bytes;
-use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub const LANGUAGE_DEFAULT: &str = "en";
 
@@ -46,7 +45,6 @@ pub enum DictationError {
     MissingAudio,
     InvalidAudio,
     InvalidModelLanguage(&'static str),
-    TooLong,
     UnsupportedModel,
     RateLimited,
     Timeout,
@@ -96,12 +94,6 @@ fn matches_model_with_language(selection: &str, model_id: &str) -> bool {
 pub struct Dictation {
     models: Vec<Model>,
     language_default: Language,
-    slots: Semaphore,
-}
-
-pub struct DictationSlot<'a> {
-    dictation: &'a Dictation,
-    _permit: SemaphorePermit<'a>,
 }
 
 impl Dictation {
@@ -109,7 +101,6 @@ impl Dictation {
         Self {
             models: Vec::new(),
             language_default: Language(LANGUAGE_DEFAULT.to_owned()),
-            slots: Semaphore::new(2),
         }
         .with_provider(provider)
     }
@@ -199,29 +190,16 @@ impl Dictation {
         Ok((model, language))
     }
 
-    pub fn reserve(&self) -> Result<DictationSlot<'_>, DictationError> {
-        let permit = self
-            .slots
-            .try_acquire()
-            .map_err(|_| DictationError::RateLimited)?;
-        Ok(DictationSlot {
-            dictation: self,
-            _permit: permit,
-        })
-    }
-}
-
-impl DictationSlot<'_> {
     pub async fn transcribe(
-        self,
+        &self,
         audio: Bytes,
         model_id: Option<&str>,
         language: Option<Language>,
     ) -> Result<Transcript, DictationError> {
-        let (model, model_language) = self.dictation.select_model(model_id)?;
+        let (model, model_language) = self.select_model(model_id)?;
         let language = language
             .or(model_language)
-            .unwrap_or_else(|| self.dictation.language_default.clone());
+            .unwrap_or_else(|| self.language_default.clone());
         if audio.is_empty() {
             return Err(DictationError::MissingAudio);
         }

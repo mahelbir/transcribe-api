@@ -32,14 +32,6 @@ impl Failure {
         }
     }
 
-    pub const TOO_LARGE: Self = Self {
-        param: Some("file"),
-        ..Self::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "file_too_large",
-            "Maximum file size is 25 MiB.",
-        )
-    };
     pub const TIMEOUT: Self = Self::new(
         StatusCode::GATEWAY_TIMEOUT,
         "timeout",
@@ -59,9 +51,6 @@ impl From<DictationError> for Failure {
             DictationError::InvalidModelLanguage(message) => Self::invalid("model", message),
             DictationError::InvalidAudio => {
                 Self::invalid("file", "Invalid or unsupported audio file.")
-            }
-            DictationError::TooLong => {
-                Self::invalid("file", "Audio exceeds the provider's duration limit.")
             }
             DictationError::UnsupportedModel => {
                 Self::invalid("model", "This model is not available.")
@@ -88,12 +77,8 @@ impl From<DictationError> for Failure {
 }
 
 impl From<MultipartError> for Failure {
-    fn from(error: MultipartError) -> Self {
-        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            Self::TOO_LARGE
-        } else {
-            Self::invalid("file", "Invalid multipart body.")
-        }
+    fn from(_: MultipartError) -> Self {
+        Self::invalid("file", "Invalid multipart body.")
     }
 }
 

@@ -61,12 +61,7 @@ An invalid language suffix on a known model returns HTTP 400.
 
 ## Limits
 
-- Send one file up to 25 MiB per `multipart/form-data` request.
-  The server allows 60 seconds to receive the upload.
-  Set your client's timeout to allow for
-  [transcription time](../providers/gemini.md#recordings) as well.
-- New uploads return HTTP 429 while both transcription slots are busy.
+- Send one file per `multipart/form-data` request.
+- Set your client's timeout to cover both the upload and transcription.
 - Leave `prompt` empty and omit `temperature` or set it to zero.
 - No streaming, subtitles, timestamps or speaker labels.
-
-[Server setup and providers](../../README.md#supported-integrations)

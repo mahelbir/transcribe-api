@@ -321,8 +321,6 @@ async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
         let (provider, received) = fixture(Reply::Recording(recognizer), None, "en").await;
         let dictation = Dictation::new(provider).unwrap();
         let transcript = dictation
-            .reserve()
-            .unwrap()
             .transcribe(audio.clone(), model, None)
             .await
             .unwrap();

@@ -3,8 +3,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{Request, State},
-    handler::Handler,
+    extract::State,
     http::{HeaderMap, StatusCode},
     routing::post,
 };
@@ -90,36 +89,30 @@ async fn routes_a_registered_whisper_model_to_its_provider() {
 }
 
 #[tokio::test]
-async fn rejects_overload_before_reading_the_file() {
-    let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
-    let base = serve_shared(dictation.clone()).await;
-    let first = dictation.reserve().unwrap();
-    let _second = dictation.reserve().unwrap();
-    let endpoint = format!("{base}/openai/v1/audio/transcriptions");
-    let send = || {
-        Client::new()
-            .post(&endpoint)
-            .multipart(multipart::Form::new().text("model", "unsupported"))
-            .send()
-    };
-    assert_eq!(send().await.unwrap().status(), 429);
-    let alternate = Client::new()
-        .post(format!("{base}/demo/v1/audio/transcriptions"))
-        .body("sample")
-        .send()
+async fn forwards_three_simultaneous_requests_to_the_provider() {
+    struct ConcurrentProvider(tokio::sync::Barrier);
+
+    impl Provider for ConcurrentProvider {
+        const ID: &'static str = "concurrent";
+        const MODEL_DEFAULT: &'static str = "concurrent-test";
+
+        async fn transcribe(&self, _: Recording) -> Result<Transcript, DictationError> {
+            self.0.wait().await;
+            Ok(Transcript::default())
+        }
+    }
+
+    let provider = ConcurrentProvider(tokio::sync::Barrier::new(3));
+    let base = serve_dictation(Dictation::new(provider).unwrap()).await;
+    let client = Client::new();
+    let upload = || upload_sample(&client, &base, None, None);
+    let requests = async { tokio::join!(upload(), upload(), upload()) };
+    let (first, second, third) = tokio::time::timeout(std::time::Duration::from_secs(5), requests)
         .await
         .unwrap();
-    assert_eq!(alternate.status(), 429);
-    let send_oversized = || {
-        let request = Request::post("/demo/v1/audio/transcriptions")
-            .body(Body::from(vec![0; 2 * 1024 * 1024 + 1]))
-            .unwrap();
-        transcribe_demo.call(request, dictation.clone())
-    };
-    assert_eq!(send_oversized().await.status(), 429);
-    drop(first);
-    assert_eq!(send().await.unwrap().status(), 400);
-    assert_eq!(send_oversized().await.status(), 413);
+    for response in [first, second, third] {
+        assert_eq!(response.status(), 200);
+    }
 }
 
 impl Provider for OtherProvider {
@@ -206,7 +199,7 @@ async fn serve_with(language: &str) -> String {
 }
 
 async fn serve_dictation(dictation: Dictation) -> String {
-    serve_shared(Arc::new(dictation)).await
+    serve_app(router(Arc::new(dictation), api_formats())).await
 }
 
 async fn transcribe_demo(
@@ -214,9 +207,6 @@ async fn transcribe_demo(
     headers: HeaderMap,
     body: Body,
 ) -> Result<String, StatusCode> {
-    let slot = dictation
-        .reserve()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let audio = to_bytes(body, 2 * 1024 * 1024)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
@@ -225,15 +215,11 @@ async fn transcribe_demo(
         .map(parse_language)
         .transpose()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let transcript = slot
+    let transcript = dictation
         .transcribe(audio, hint("model"), language)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(format!("Transcript: {}", transcript.text))
-}
-
-async fn serve_shared(dictation: Arc<Dictation>) -> String {
-    serve_app(router(dictation, api_formats())).await
 }
 
 fn api_formats() -> Router<Arc<Dictation>> {
