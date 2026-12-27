@@ -257,8 +257,7 @@ async fn fixture(
     let page_requests = received.clone();
     let app = app.route(
         "/app",
-        get(async move |request: Request| {
-            assert_eq!(request.version(), reqwest::Version::HTTP_11);
+        get(async move || {
             let index = page_requests.key_fetches.fetch_add(1, Ordering::SeqCst);
             format!(r#"{{"VVlN6d":"AIza{index:035}"}}"#)
         }),
@@ -266,16 +265,47 @@ async fn fixture(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut provider = Gemini::new(cookie_file).unwrap();
-    provider.web_client = Gemini::client_builder()
-        .https_only(false)
-        .http1_only()
-        .build()
-        .unwrap();
-    provider.speech_client = Gemini::client_builder().https_only(false).build().unwrap();
+    let mut provider = Gemini::with_session(Session::load(cookie_file).unwrap(), || {
+        Gemini::client_builder().https_only(false)
+    })
+    .unwrap();
     provider.endpoint = format!("http://{address}/");
     provider.web_url = format!("http://{address}/app");
     (provider, received)
+}
+
+#[tokio::test]
+async fn offers_http2_only_for_speech_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = Gemini::new(None).unwrap();
+    provider.endpoint = format!("https://{}/", listener.local_addr().unwrap());
+    provider.web_url = format!("{}app", provider.endpoint);
+    for expect_http2 in [false, true] {
+        let handshake = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let handshake = tokio_rustls::LazyConfigAcceptor::new(Default::default(), socket)
+                .await
+                .unwrap();
+            let hello = handshake.client_hello();
+            let protocols: Vec<_> = hello.alpn().unwrap().collect();
+            assert!(protocols.contains(&b"http/1.1".as_slice()));
+            assert_eq!(protocols.contains(&b"h2".as_slice()), expect_http2);
+        };
+        let request = async {
+            if expect_http2 {
+                let _ = provider
+                    .request(ChannelRequest::Preflight, "en")
+                    .send()
+                    .await;
+            } else {
+                let _ = provider.load_web_key().await;
+            }
+        };
+        tokio::select! {
+            () = handshake => (),
+            () = request => panic!("request finished before the TLS handshake"),
+        }
+    }
 }
 
 async fn assert_single_session(

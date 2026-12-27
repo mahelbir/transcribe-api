@@ -171,22 +171,25 @@ impl Gemini {
     }
 
     pub fn new(cookie_file: Option<&Path>) -> Result<Self, &'static str> {
-        Self::with_session(Session::load(cookie_file)?)
+        Self::with_session(Session::load(cookie_file)?, Self::client_builder)
     }
 
     pub fn with_cookie(cookie: &str) -> Result<Self, &'static str> {
-        Self::with_session(Session::parse(cookie)?)
+        Self::with_session(Session::parse(cookie)?, Self::client_builder)
     }
 
-    fn with_session(session: Session) -> Result<Self, &'static str> {
+    fn with_session(
+        session: Session,
+        client_builder: impl Fn() -> reqwest::ClientBuilder,
+    ) -> Result<Self, &'static str> {
         let build_client = |builder: reqwest::ClientBuilder| {
             builder.build().map_err(|_| "Could not initialize HTTPS")
         };
         Ok(Self {
             endpoint: session.endpoint().to_owned(),
             web_url: format!("{}/app", session::ORIGIN),
-            web_client: build_client(Self::client_builder().http1_only())?,
-            speech_client: build_client(Self::client_builder())?,
+            web_client: build_client(client_builder().http1_only())?,
+            speech_client: build_client(client_builder())?,
             session,
             web_key: Mutex::new(None),
         })
