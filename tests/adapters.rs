@@ -13,12 +13,142 @@ use tokio::net::TcpListener;
 use transcribe_api::{
     dictation::{
         Dictation, DictationError, LANGUAGE_DEFAULT, Provider, Recording, Transcript,
-        parse_language,
+        TranscriptSegment, TranscriptTiming, TranscriptionMode, parse_language,
     },
     openai, router, router_with_api_key,
 };
 
 struct OtherProvider;
+
+struct TimedProvider;
+
+impl Provider for TimedProvider {
+    const ID: &'static str = "timed";
+    const MODEL_DEFAULT: &'static str = "timed-clean";
+
+    async fn transcribe(&self, _: Recording) -> Result<Transcript, DictationError> {
+        unreachable!()
+    }
+
+    async fn transcribe_with(
+        &self,
+        recording: Recording,
+        mode: TranscriptionMode,
+    ) -> Result<Transcript, DictationError> {
+        assert!(matches!(mode, TranscriptionMode::Segments));
+        Ok(Transcript {
+            text: "Bugün.".into(),
+            timing: Some(TranscriptTiming {
+                duration: 2.0,
+                language: recording.language,
+                segments: vec![TranscriptSegment {
+                    start: 0.25,
+                    end: 1.5,
+                    text: "Bugün.".into(),
+                }],
+            }),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn requires_an_explicit_registered_model_even_when_the_default_supports_segments() {
+    let dictation = Dictation::new(TimedProvider).unwrap();
+    for model_id in [None, Some(""), Some("  "), Some("whisper-1")] {
+        let transcript = dictation
+            .transcribe_with("sample".into(), model_id, None, TranscriptionMode::Segments)
+            .await;
+        assert!(matches!(transcript, Err(DictationError::UnsupportedMode)));
+    }
+}
+
+#[tokio::test]
+async fn returns_provider_timing_with_the_effective_language() {
+    let transcript = Dictation::new(TimedProvider)
+        .unwrap()
+        .transcribe_with(
+            "sample".into(),
+            Some("timed-clean-en"),
+            Some(parse_language("tr").unwrap()),
+            TranscriptionMode::Segments,
+        )
+        .await
+        .unwrap();
+    let timing = transcript.timing.unwrap();
+    assert_eq!(timing.language, "tr");
+    assert_eq!(timing.duration, 2.0);
+    let [segment] = timing.segments.as_slice() else {
+        panic!("Expected one segment");
+    };
+    assert_eq!((segment.start, segment.end), (0.25, 1.5));
+    assert_eq!(segment.text, transcript.text);
+}
+
+#[tokio::test]
+async fn rejects_segments_before_transcribing_with_an_unsupported_provider() {
+    let dictation = Dictation::new(AmbiguousProvider).unwrap();
+    let transcript = dictation
+        .transcribe_with(
+            "sample".into(),
+            Some(AmbiguousProvider::MODEL_DEFAULT),
+            None,
+            TranscriptionMode::Segments,
+        )
+        .await;
+    assert!(matches!(transcript, Err(DictationError::UnsupportedMode)));
+}
+
+#[tokio::test]
+async fn streams_the_final_text_once_for_a_provider_without_updates() {
+    let dictation = Dictation::new(OtherProvider).unwrap();
+    let (updates, mut reader) = tokio::sync::mpsc::channel(2);
+    let transcript = dictation
+        .transcribe_with(
+            "sample".into(),
+            Some("other-provider-natural-en-US"),
+            None,
+            TranscriptionMode::Streaming(updates),
+        )
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "Today, sorry, tomorrow.");
+    assert_eq!(reader.recv().await, Some(transcript.text));
+    assert_eq!(reader.recv().await, None);
+}
+
+#[tokio::test]
+async fn stops_pending_transcription_when_the_stream_reader_disconnects() {
+    struct PendingProvider;
+
+    impl Provider for PendingProvider {
+        const ID: &'static str = "pending";
+        const MODEL_DEFAULT: &'static str = "pending-default";
+
+        async fn transcribe(&self, _: Recording) -> Result<Transcript, DictationError> {
+            std::future::pending().await
+        }
+    }
+
+    let dictation = Dictation::new(PendingProvider).unwrap();
+    let (updates, reader) = tokio::sync::mpsc::channel(1);
+    let transcription = dictation.transcribe_with(
+        "sample".into(),
+        None,
+        None,
+        TranscriptionMode::Streaming(updates),
+    );
+    tokio::pin!(transcription);
+    tokio::select! {
+        biased;
+        _ = &mut transcription => panic!("Expected pending transcription"),
+        _ = std::future::ready(()) => drop(reader),
+    }
+    let transcript = tokio::time::timeout(std::time::Duration::from_secs(1), transcription)
+        .await
+        .unwrap();
+    assert!(matches!(transcript, Err(DictationError::Unavailable)));
+}
 
 async fn upload_sample(
     client: &Client,
@@ -405,6 +535,7 @@ impl Provider for EchoProvider {
         Ok(Transcript {
             text: format!("{} {}", recording.model, recording.language),
             word_parts: Some(vec!["part".to_owned()]),
+            ..Default::default()
         })
     }
 }

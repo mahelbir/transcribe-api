@@ -1,6 +1,7 @@
 use std::{pin::Pin, sync::Arc};
 
 use bytes::Bytes;
+use tokio::sync::mpsc;
 
 pub const LANGUAGE_DEFAULT: &str = "en";
 
@@ -38,6 +39,19 @@ pub struct Recording {
 pub struct Transcript {
     pub text: String,
     pub word_parts: Option<Vec<String>>,
+    pub timing: Option<TranscriptTiming>,
+}
+
+pub struct TranscriptTiming {
+    pub duration: f64,
+    pub language: String,
+    pub segments: Vec<TranscriptSegment>,
+}
+
+pub struct TranscriptSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,11 +60,32 @@ pub enum DictationError {
     InvalidAudio,
     InvalidModelLanguage(&'static str),
     UnsupportedModel,
+    UnsupportedMode,
     RateLimited,
     Timeout,
     Unavailable,
     Authentication,
     Upstream,
+}
+
+pub enum TranscriptionMode {
+    Standard,
+    Streaming(mpsc::Sender<String>),
+    Segments,
+}
+
+pub(crate) async fn while_connected<T>(
+    updates: Option<&mpsc::Sender<String>>,
+    work: impl Future<Output = Result<T, DictationError>>,
+) -> Result<T, DictationError> {
+    let Some(updates) = updates else {
+        return work.await;
+    };
+    tokio::select! {
+        biased;
+        _ = updates.closed() => Err(DictationError::Unavailable),
+        outcome = work => outcome,
+    }
 }
 
 pub trait Provider: Send + Sync + 'static {
@@ -62,18 +97,51 @@ pub trait Provider: Send + Sync + 'static {
         &self,
         recording: Recording,
     ) -> impl Future<Output = Result<Transcript, DictationError>> + Send;
+
+    fn transcribe_with(
+        &self,
+        recording: Recording,
+        mode: TranscriptionMode,
+    ) -> impl Future<Output = Result<Transcript, DictationError>> + Send {
+        async move {
+            let updates = match &mode {
+                TranscriptionMode::Standard => None,
+                TranscriptionMode::Segments => return Err(DictationError::UnsupportedMode),
+                TranscriptionMode::Streaming(updates) => Some(updates),
+            };
+            let transcript =
+                while_connected(updates, async { self.transcribe(recording).await }).await?;
+            if let Some(updates) = updates
+                && !transcript.text.is_empty()
+            {
+                updates
+                    .send(transcript.text.clone())
+                    .await
+                    .map_err(|_| DictationError::Unavailable)?;
+            }
+            Ok(transcript)
+        }
+    }
 }
 
 type TranscriptionFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Transcript, DictationError>> + Send + 'a>>;
 
 trait Transcriber: Send + Sync {
-    fn transcribe_boxed(&self, recording: Recording) -> TranscriptionFuture<'_>;
+    fn transcribe_boxed(
+        &self,
+        recording: Recording,
+        mode: TranscriptionMode,
+    ) -> TranscriptionFuture<'_>;
 }
 
 impl<P: Provider> Transcriber for P {
-    fn transcribe_boxed(&self, recording: Recording) -> TranscriptionFuture<'_> {
-        Box::pin(self.transcribe(recording))
+    fn transcribe_boxed(
+        &self,
+        recording: Recording,
+        mode: TranscriptionMode,
+    ) -> TranscriptionFuture<'_> {
+        Box::pin(self.transcribe_with(recording, mode))
     }
 }
 
@@ -156,14 +224,9 @@ impl Dictation {
     fn select_model(
         &self,
         model_id: Option<&str>,
+        mode: &TranscriptionMode,
     ) -> Result<(&Model, Option<Language>), DictationError> {
-        let model_default = self
-            .models
-            .first()
-            .ok_or(DictationError::UnsupportedModel)?;
-        let Some(id) = model_id.map(str::trim).filter(|id| !id.is_empty()) else {
-            return Ok((model_default, None));
-        };
+        let id = model_id.unwrap_or_default().trim();
         let Some((model, suffix)) = self
             .models
             .iter()
@@ -176,11 +239,20 @@ impl Dictation {
             })
             .max_by_key(|(model, _)| model.id.len())
         else {
-            let model_preview: String = id.chars().take(128).collect();
-            eprintln!(
-                "Warning: Unknown model {model_preview:?}. Using default model {:?}.",
-                model_default.id
-            );
+            if matches!(mode, TranscriptionMode::Segments) {
+                return Err(DictationError::UnsupportedMode);
+            }
+            let model_default = self
+                .models
+                .first()
+                .ok_or(DictationError::UnsupportedModel)?;
+            if !id.is_empty() {
+                let model_preview: String = id.chars().take(128).collect();
+                eprintln!(
+                    "Warning: Unknown model {model_preview:?}. Using default model {:?}.",
+                    model_default.id
+                );
+            }
             return Ok((model_default, None));
         };
         let language = suffix
@@ -196,7 +268,18 @@ impl Dictation {
         model_id: Option<&str>,
         language: Option<Language>,
     ) -> Result<Transcript, DictationError> {
-        let (model, model_language) = self.select_model(model_id)?;
+        self.transcribe_with(audio, model_id, language, TranscriptionMode::Standard)
+            .await
+    }
+
+    pub async fn transcribe_with(
+        &self,
+        audio: Bytes,
+        model_id: Option<&str>,
+        language: Option<Language>,
+        mode: TranscriptionMode,
+    ) -> Result<Transcript, DictationError> {
+        let (model, model_language) = self.select_model(model_id, &mode)?;
         let language = language
             .or(model_language)
             .unwrap_or_else(|| self.language_default.clone());
@@ -208,6 +291,6 @@ impl Dictation {
             language: language.0,
             model: model.id,
         };
-        model.transcriber.transcribe_boxed(recording).await
+        model.transcriber.transcribe_boxed(recording, mode).await
     }
 }

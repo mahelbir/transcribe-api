@@ -55,6 +55,9 @@ impl From<DictationError> for Failure {
             DictationError::UnsupportedModel => {
                 Self::invalid("model", "This model is not available.")
             }
+            DictationError::UnsupportedMode => {
+                Self::invalid("model", "This model does not support segment timestamps.")
+            }
             DictationError::RateLimited => Self::RATE_LIMIT,
             DictationError::Timeout => Self::TIMEOUT,
             DictationError::Unavailable => Self::new(
