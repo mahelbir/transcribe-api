@@ -4,11 +4,7 @@ Set your app’s base URL to `http://127.0.0.1:7718/openai/v1` or replace `127.0
 `transcribe-api` sends recordings to your configured provider.
 You don't need an OpenAI account.
 
-## API key
-
-Set [`TRANSCRIBE_API_KEY`](../../README.md#configuration) in `.env`, restart the server, and enter the same key in your app’s **API Key** field.
-
-If no key is configured, leave the field blank or enter `local` if your app requires a value.
+If you haven’t set a [server API key](../../README.md#api-key), leave your app’s **API Key** field blank or enter `local` if required.
 
 ## Upload a recording
 

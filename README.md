@@ -67,9 +67,16 @@ Check the server without contacting a dictation provider.
 | `.env` variable         | Default                  | Description                                                                          |
 |-------------------------|--------------------------|--------------------------------------------------------------------------------------|
 | `PORT`                  | `7718` in `.env.example` | Required local TCP port.                                                             |
-| `TRANSCRIBE_API_KEY`    | None                     | Optional API key shared by all clients.                                              |
+| `TRANSCRIBE_API_KEY`    | None                     | Optional [API key](#api-key) shared by all clients.                                  |
 | `DICTATION_LANGUAGE`    | `en`                     | Default language for transcription.                                                  |
 | `GEMINI_COOKIE`         | None                     | Optional [Google session cookies](docs/providers/gemini.md#optional-google-session). |
+
+### API Key
+
+Without an API key, any website that can reach the server can submit recordings and read the responses.
+
+Set `TRANSCRIBE_API_KEY` in `.env` and enter the same key in your app’s **API Key** field.
+Restart the standalone server or run `docker compose up -d --force-recreate` to apply the change.
 
 ### Model Selection
 

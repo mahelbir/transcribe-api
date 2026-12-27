@@ -5,6 +5,11 @@ services:
       - "127.0.0.1:${PORT:?PORT is required}:${PORT:?PORT is required}"
     restart: unless-stopped
     env_file: .env
+    environment:
+      - PORT
+      - TRANSCRIBE_API_KEY
+      - DICTATION_LANGUAGE
+      - GEMINI_COOKIE
     init: true
     read_only: true
     tmpfs:
