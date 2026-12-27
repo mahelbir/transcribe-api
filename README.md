@@ -82,8 +82,11 @@ Check the server without contacting a dictation provider.
 
 ### Model Selection
 
-Each provider defines its own models and picks a default.
-If you omit `model`, the server uses the default provider's default model.
+[Gemini](docs/providers/gemini.md) is the default provider for all API formats.
+If your app omits the model or leaves it blank, the server uses the
+provider’s default model.
+For unknown model IDs, the server uses the same default and logs a warning
+with both model IDs.
 
 ### Language Selection
 

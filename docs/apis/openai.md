@@ -48,16 +48,16 @@ List the models available on your server.
 curl http://127.0.0.1:7718/openai/v1/models
 ```
 
-Use the full `id` from the list, such as `gemini-smart` or `gemini-natural`.
-You can append a language code, as in `gemini-smart-en-US`.
+Use the full `id` from the list, such as `gemini-smart`. You can append a language code, as in `gemini-smart-en-US`.
 
-Omit `model` to use the [default model](../../README.md#model-selection).
-Some apps send `whisper-1`, `gpt-transcribe`, `gpt-4o-transcribe` or
-`gpt-4o-mini-transcribe` automatically.
-If that ID is missing from the list, the server uses the default model.
+Omit `model` or leave it blank to use the
+[default model](../../README.md#model-selection).
+If your app sends an unknown model ID, the server logs a warning and
+uses the default model.
 
 Send one language hint (`language` or `languages[]`).
 It overrides the [model's language suffix](../../README.md#language-selection).
+An invalid language suffix on a known model returns HTTP 400.
 
 ## Limits
 

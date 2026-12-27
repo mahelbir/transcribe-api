@@ -43,23 +43,26 @@ async fn upload_sample(
 }
 
 #[tokio::test]
-async fn openai_aliases_use_the_default_model_and_allow_a_language_override() {
+async fn all_formats_use_the_default_for_unknown_models_and_keep_the_language() {
     let base = serve_with("en-US").await;
     let client = Client::new();
-    for alias in [
-        None,
-        Some("whisper-1"),
-        Some("gpt-transcribe"),
-        Some("gpt-4o-transcribe"),
-        Some("gpt-4o-mini-transcribe"),
-    ] {
-        let response = upload_sample(&client, &base, alias, Some("en")).await;
+    for model in ["unlisted", "whisper-1", "gemini-smart"] {
+        let response = upload_sample(&client, &base, Some(model), Some("en")).await;
         assert_eq!(response.json::<Value>().await.unwrap()["text"], "Tomorrow.");
+        let alternate = client
+            .post(format!("{base}/demo/v1/audio/transcriptions"))
+            .header("model", model)
+            .header("language", "en")
+            .body("sample")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alternate.text().await.unwrap(), "Transcript: Tomorrow.");
     }
 }
 
 #[tokio::test]
-async fn routes_listed_models_before_applying_openai_aliases() {
+async fn routes_a_registered_whisper_model_to_its_provider() {
     struct Whisper;
 
     impl Provider for Whisper {
@@ -181,12 +184,9 @@ async fn accepts_model_languages_and_prioritizes_explicit_fields_in_any_order() 
             .unwrap();
         assert_eq!(body, json!({"text":"Today, sorry, tomorrow."}));
     }
-    for model in [
-        "gemini-smart",
-        "other-provider-natural-",
-        "other-provider-natural-007",
-    ] {
+    for model in ["other-provider-natural-", "other-provider-natural-007"] {
         let response = upload_sample(&client, &base, Some(model), None).await;
+        assert_eq!(response.status(), 400);
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["param"], "model");
     }
@@ -353,7 +353,7 @@ async fn maps_provider_limits_and_only_advertises_available_models() {
         .unwrap();
     assert_eq!(models["data"].as_array().unwrap().len(), 2);
     assert_eq!(models["data"][0]["id"], "other-provider-clean");
-    for (model, expected_status) in [("other-words", 400), ("whisper-1", 429)] {
+    for model in ["other-provider-clean", "other-words"] {
         let response = client
             .post(format!("{base}/openai/v1/audio/transcriptions"))
             .multipart(
@@ -364,7 +364,7 @@ async fn maps_provider_limits_and_only_advertises_available_models() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), expected_status);
+        assert_eq!(response.status(), 429);
         assert!(response.json::<Value>().await.unwrap()["error"]["message"].is_string());
     }
 }
@@ -404,14 +404,20 @@ impl Provider for EchoProvider {
 }
 
 #[tokio::test]
-async fn uses_the_default_providers_own_model_when_no_model_is_given() {
+async fn uses_the_first_providers_default_for_missing_or_unknown_models() {
     let dictation = Dictation::new(EchoProvider)
         .unwrap()
         .with_provider(OtherProvider)
         .unwrap();
     let base = serve_dictation(dictation).await;
     let client = Client::new();
-    for model in [None, Some("whisper-1"), Some("other-words")] {
+    for model in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("unlisted"),
+        Some("other-words"),
+    ] {
         let response = upload_sample(&client, &base, model, None).await;
         assert_eq!(response.status(), 200, "{model:?}");
         assert_eq!(
@@ -482,14 +488,6 @@ async fn lists_and_dispatches_only_the_models_of_each_registered_provider() {
         alternate.text().await.unwrap(),
         "Transcript: other-words fr"
     );
-    let unknown = client
-        .post(format!("{base}/demo/v1/audio/transcriptions"))
-        .header("model", "whisper-1")
-        .body("sample")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unknown.status(), 400);
     for model in [
         "other-clean",
         "other-provider-words",
@@ -498,10 +496,9 @@ async fn lists_and_dispatches_only_the_models_of_each_registered_provider() {
         "other-wordsx",
     ] {
         let response = upload_sample(&client, &base, Some(model), None).await;
-        assert_eq!(response.status(), 400);
         assert_eq!(
-            response.json::<Value>().await.unwrap()["error"]["param"],
-            "model"
+            response.json::<Value>().await.unwrap(),
+            json!({"text":"Tomorrow."})
         );
     }
 }

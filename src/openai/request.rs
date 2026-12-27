@@ -4,7 +4,7 @@ use axum::extract::Multipart;
 use bytes::Bytes;
 
 use super::error::Failure;
-use crate::dictation::{Language, Model, parse_language};
+use crate::dictation::{Language, parse_language};
 
 pub const FILE_LIMIT: usize = 25 * 1024 * 1024;
 const FORM_FIELDS: [&str; 8] = [
@@ -33,7 +33,7 @@ fn is_zero_temperature(temperature: &str) -> bool {
 }
 
 impl TranscriptionRequest {
-    pub async fn parse(mut form: Multipart, models: &[Model]) -> Result<Self, Failure> {
+    pub async fn parse(mut form: Multipart) -> Result<Self, Failure> {
         let mut model = None;
         let mut audio = Bytes::new();
         let mut language = None;
@@ -69,10 +69,6 @@ impl TranscriptionRequest {
                 .map_err(|_| Failure::invalid(name, "Expected UTF-8."))?
                 .trim();
             match (name, option) {
-                (
-                    "model",
-                    "whisper-1" | "gpt-transcribe" | "gpt-4o-transcribe" | "gpt-4o-mini-transcribe",
-                ) if !models.iter().any(|model| model.id == option) => {}
                 ("model", id) => model = Some(id.to_owned()),
                 ("language" | "languages", code) => {
                     language = Some(

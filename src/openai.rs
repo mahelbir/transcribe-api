@@ -62,7 +62,7 @@ async fn transcribe(
     let slot = dictation.reserve()?;
     let request = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        TranscriptionRequest::parse(form, dictation.models()),
+        TranscriptionRequest::parse(form),
     )
     .await
     .map_err(|_| {

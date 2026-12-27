@@ -242,8 +242,8 @@ async fn rejects_unreadable_audio_before_contacting_google() {
 }
 
 #[tokio::test]
-async fn rejects_short_model_names_with_or_without_a_language() {
-    for model in ["natural", "smart", "detailed", "natural-en-US", "smart-tr"] {
+async fn rejects_invalid_language_suffixes_on_known_models() {
+    for model in ["gemini-smart-", "gemini-natural-123"] {
         let response = upload(multipart::Form::new().text("model", model)).await;
         assert_eq!(response.status(), 400, "{model}");
         let body: Value = response.json().await.unwrap();
@@ -252,10 +252,10 @@ async fn rejects_short_model_names_with_or_without_a_language() {
 }
 
 #[tokio::test]
-async fn rejects_unknown_models_missing_audio_and_unsupported_formats() {
+async fn rejects_missing_audio_and_unsupported_formats() {
     for (form, param) in [
         (multipart::Form::new().text("model", "whisper-1"), "file"),
-        (multipart::Form::new().text("model", "unlisted"), "model"),
+        (multipart::Form::new().text("model", "unlisted"), "file"),
         (multipart::Form::new().text("language", "123"), "language"),
         (
             multipart::Form::new().text("languages[]", "123"),

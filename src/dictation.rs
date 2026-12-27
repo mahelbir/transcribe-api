@@ -95,7 +95,6 @@ fn matches_model_with_language(selection: &str, model_id: &str) -> bool {
 
 pub struct Dictation {
     models: Vec<Model>,
-    model_default: &'static str,
     language_default: Language,
     slots: Semaphore,
 }
@@ -109,7 +108,6 @@ impl Dictation {
     pub fn new<P: Provider>(provider: P) -> Result<Self, &'static str> {
         Self {
             models: Vec::new(),
-            model_default: P::MODEL_DEFAULT,
             language_default: Language(LANGUAGE_DEFAULT.to_owned()),
             slots: Semaphore::new(2),
         }
@@ -168,8 +166,14 @@ impl Dictation {
         &self,
         model_id: Option<&str>,
     ) -> Result<(&Model, Option<Language>), DictationError> {
-        let id = model_id.unwrap_or(self.model_default);
-        let (model, suffix) = self
+        let model_default = self
+            .models
+            .first()
+            .ok_or(DictationError::UnsupportedModel)?;
+        let Some(id) = model_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok((model_default, None));
+        };
+        let Some((model, suffix)) = self
             .models
             .iter()
             .filter_map(|model| {
@@ -180,7 +184,14 @@ impl Dictation {
                 }
             })
             .max_by_key(|(model, _)| model.id.len())
-            .ok_or(DictationError::UnsupportedModel)?;
+        else {
+            let model_preview: String = id.chars().take(128).collect();
+            eprintln!(
+                "Warning: Unknown model {model_preview:?}. Using default model {:?}.",
+                model_default.id
+            );
+            return Ok((model_default, None));
+        };
         let language = suffix
             .map(parse_language)
             .transpose()
