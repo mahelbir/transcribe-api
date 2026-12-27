@@ -1,16 +1,16 @@
-use std::{fs::File, process::Stdio, time::Duration};
+use std::{fs::File, io::SeekFrom, process::Stdio, time::Duration};
 
 use bytes::Bytes;
 use tokio::{
-    io::{AsyncSeekExt, AsyncWriteExt},
-    process::Command,
+    io::{self, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter, Take},
+    process::{Child, Command},
     task,
 };
 
 use crate::dictation::{DictationError as Failure, RecordingAudio};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub(crate) const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
@@ -51,13 +51,7 @@ fn create_ffmpeg_command() -> Command {
     ffmpeg
 }
 
-async fn convert(
-    audio: RecordingAudio,
-    input: &[&str],
-    output: &[&str],
-    conversion_error: Failure,
-) -> Result<Bytes, Failure> {
-    let source = recording_file(audio).await?;
+fn start_conversion(source: Stdio, input: &[&str], output: &[&str]) -> Result<Child, Failure> {
     let mut ffmpeg = create_ffmpeg_command();
     ffmpeg
         .kill_on_drop(true)
@@ -86,53 +80,100 @@ async fn convert(
         .args(["-ac", "1", "-ar", &SAMPLE_RATE.to_string()])
         .args(output)
         .arg("pipe:1");
-    let process = ffmpeg.spawn().map_err(|_| CONFIG_ERROR)?;
-    let converted = process.wait_with_output().await.map_err(|_| CONFIG_ERROR)?;
-    if !converted.status.success() || converted.stdout.is_empty() {
-        return Err(conversion_error);
-    }
-    Ok(converted.stdout.into())
+    ffmpeg.spawn().map_err(|_| CONFIG_ERROR)
 }
 
-pub async fn decode_audio(audio: RecordingAudio) -> Result<Bytes, Failure> {
-    convert(
-        audio,
+pub struct DecodedAudio {
+    file: tokio::fs::File,
+    bytes: u64,
+    offset: u64,
+}
+
+pub async fn decode_audio(audio: RecordingAudio) -> Result<DecodedAudio, Failure> {
+    let source = recording_file(audio).await?;
+    let mut file = BufWriter::with_capacity(256 * 1024, temporary_file().await?);
+    let mut decoder = start_conversion(
+        source.into(),
         &["-format_whitelist", "mov,mp3,wav,flac,ogg,matroska,aac"],
         &["-f", "s16le"],
-        Failure::InvalidAudio,
-    )
-    .await
-}
-
-pub fn split_pcm(mut pcm: Bytes, clip_seconds: usize) -> Vec<Bytes> {
-    let mut parts = Vec::new();
-    const WINDOW: usize = BYTES_PER_SECOND / 20;
-    let clip_bytes = clip_seconds * BYTES_PER_SECOND;
-    let search_start = clip_bytes - 5 * BYTES_PER_SECOND;
-    while pcm.len() > clip_bytes {
-        let (quietest, _) = pcm[search_start..clip_bytes]
-            .as_chunks::<WINDOW>()
-            .0
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, window)| {
-                window
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|s| i16::from_le_bytes(*s).unsigned_abs() as u32)
-                    .sum::<u32>()
-            })
-            .unwrap();
-        parts.push(pcm.split_to(search_start + quietest * WINDOW + WINDOW / 2));
+    )?;
+    let mut pcm = decoder.stdout.take().ok_or(CONFIG_ERROR)?;
+    let bytes = io::copy(&mut pcm, &mut file)
+        .await
+        .map_err(|_| CONFIG_ERROR)?;
+    file.flush().await.map_err(|_| CONFIG_ERROR)?;
+    let exit = decoder.wait().await.map_err(|_| CONFIG_ERROR)?;
+    if !exit.success() || bytes == 0 || !bytes.is_multiple_of(2) {
+        return Err(Failure::InvalidAudio);
     }
-    parts.push(pcm);
-    parts
+    Ok(DecodedAudio {
+        file: file.into_inner(),
+        bytes,
+        offset: 0,
+    })
 }
 
-pub async fn encode_webm(pcm: Bytes) -> Result<Bytes, Failure> {
-    convert(
-        RecordingAudio::Bytes(pcm),
+impl DecodedAudio {
+    pub fn len(&self) -> u64 {
+        self.bytes
+    }
+
+    pub async fn next_pcm(
+        &mut self,
+        clip_seconds: u64,
+    ) -> Result<Option<Take<&mut tokio::fs::File>>, Failure> {
+        if self.offset == self.bytes {
+            return Ok(None);
+        }
+        let clip_bytes = clip_seconds * BYTES_PER_SECOND as u64;
+        let remaining = self.bytes - self.offset;
+        let length = if remaining <= clip_bytes {
+            remaining
+        } else {
+            const SEARCH_BYTES: usize = 5 * BYTES_PER_SECOND;
+            let search_start = clip_bytes - SEARCH_BYTES as u64;
+            let mut samples = vec![0; SEARCH_BYTES];
+            self.file
+                .seek(SeekFrom::Start(self.offset + search_start))
+                .await
+                .map_err(|_| CONFIG_ERROR)?;
+            self.file
+                .read_exact(&mut samples)
+                .await
+                .map_err(|_| CONFIG_ERROR)?;
+            search_start + find_quietest_cut(&samples) as u64
+        };
+        self.file
+            .seek(SeekFrom::Start(self.offset))
+            .await
+            .map_err(|_| CONFIG_ERROR)?;
+        self.offset += length;
+        Ok(Some((&mut self.file).take(length)))
+    }
+}
+
+fn find_quietest_cut(samples: &[u8]) -> usize {
+    const WINDOW: usize = BYTES_PER_SECOND / 20;
+    let (quietest, _) = samples
+        .as_chunks::<WINDOW>()
+        .0
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, window)| {
+            window
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| i16::from_le_bytes(*s).unsigned_abs() as u32)
+                .sum::<u32>()
+        })
+        .unwrap();
+    quietest * WINDOW + WINDOW / 2
+}
+
+pub async fn encode_webm(mut pcm: Take<impl AsyncRead + Unpin>) -> Result<Bytes, Failure> {
+    let mut encoder = start_conversion(
+        Stdio::piped(),
         &["-f", "s16le", "-ar", &SAMPLE_RATE.to_string(), "-ac", "1"],
         &[
             "-c:a",
@@ -146,7 +187,16 @@ pub async fn encode_webm(pcm: Bytes) -> Result<Bytes, Failure> {
             "-f",
             "webm",
         ],
-        CONFIG_ERROR,
-    )
-    .await
+    )?;
+    let mut input = encoder.stdin.take().ok_or(CONFIG_ERROR)?;
+    let feed = async move {
+        io::copy(&mut pcm, &mut input).await?;
+        Ok::<_, io::Error>(pcm.limit())
+    };
+    let (remaining, encoded) =
+        tokio::try_join!(feed, encoder.wait_with_output()).map_err(|_| CONFIG_ERROR)?;
+    if remaining != 0 || !encoded.status.success() || encoded.stdout.is_empty() {
+        return Err(CONFIG_ERROR);
+    }
+    Ok(encoded.stdout.into())
 }

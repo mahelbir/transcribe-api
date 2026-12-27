@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn decodes_recordings_longer_than_thirty_minutes() {
+pub(crate) async fn silent_flac(seconds: usize) -> Bytes {
     let encoded = create_ffmpeg_command()
         .args([
             "-v",
@@ -9,7 +8,7 @@ async fn decodes_recordings_longer_than_thirty_minutes() {
             "-f",
             "lavfi",
             "-i",
-            "anullsrc=r=16000:cl=mono:d=1801",
+            &format!("anullsrc=r=16000:cl=mono:d={seconds}"),
             "-f",
             "flac",
             "pipe:1",
@@ -18,11 +17,15 @@ async fn decodes_recordings_longer_than_thirty_minutes() {
         .await
         .unwrap();
     assert!(encoded.status.success());
-    let decoded = decode_audio(RecordingAudio::Bytes(encoded.stdout.into()))
+    encoded.stdout.into()
+}
+
+#[tokio::test]
+async fn decodes_recordings_longer_than_thirty_minutes() {
+    let decoded = decode_audio(RecordingAudio::Bytes(silent_flac(1801).await))
         .await
         .unwrap();
-    let recording_bytes = 1801 * BYTES_PER_SECOND;
-    assert_eq!(decoded.len(), recording_bytes);
+    assert_eq!(decoded.len(), 1801 * BYTES_PER_SECOND as u64);
 }
 
 #[tokio::test]
@@ -53,21 +56,43 @@ async fn preserves_samples_across_timestamp_gaps() {
     assert!(audio.len().abs_diff(96_000) < 1024);
 }
 
-#[test]
-fn splits_near_a_pause_without_losing_or_repeating_samples() {
+#[tokio::test]
+async fn splits_near_a_pause_without_losing_or_repeating_samples() {
     let mut pcm = vec![55; 180 * BYTES_PER_SECOND + 2];
     let pause = 177 * BYTES_PER_SECOND..178 * BYTES_PER_SECOND;
     pcm[..175 * BYTES_PER_SECOND].fill(0);
     pcm[pause.clone()].fill(0);
-    let parts = split_pcm(Bytes::from(pcm.clone()), 180);
-    assert_eq!(parts.len(), 2);
-    assert!(pause.contains(&parts[0].len()));
-    assert_eq!(parts.concat(), pcm);
+    let mut file = temporary_file().await.unwrap();
+    file.write_all(&pcm).await.unwrap();
+    file.flush().await.unwrap();
+    let mut decoded = DecodedAudio {
+        file,
+        bytes: pcm.len() as u64,
+        offset: 0,
+    };
+    let mut samples = Vec::new();
+    let mut first = decoded.next_pcm(180).await.unwrap().unwrap();
+    first.read_to_end(&mut samples).await.unwrap();
+    assert!(pause.contains(&samples.len()));
+    let mut last = decoded.next_pcm(180).await.unwrap().unwrap();
+    last.read_to_end(&mut samples).await.unwrap();
+    assert!(decoded.next_pcm(180).await.unwrap().is_none());
+    assert_eq!(samples, pcm);
+}
+
+#[tokio::test]
+async fn reads_exactly_three_minutes_as_one_clip() {
+    let mut decoded = decode_audio(RecordingAudio::Bytes(silent_flac(180).await))
+        .await
+        .unwrap();
+    let clip = decoded.next_pcm(180).await.unwrap().unwrap();
+    assert_eq!(clip.limit(), 180 * BYTES_PER_SECOND as u64);
+    assert!(decoded.next_pcm(180).await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn reports_an_internal_pcm_encoding_failure_as_unavailable() {
-    let incomplete_sample = Bytes::from_static(&[0]);
+    let incomplete_sample = [0u8].as_slice().take(1);
     assert_eq!(
         encode_webm(incomplete_sample).await,
         Err(Failure::Unavailable)
@@ -76,7 +101,7 @@ async fn reports_an_internal_pcm_encoding_failure_as_unavailable() {
 
 #[tokio::test(start_paused = true)]
 async fn converts_pcm_to_webm_opus_without_a_deadline() {
-    let webm = encode_webm(Bytes::from(vec![0; 32000])).await.unwrap();
+    let webm = encode_webm(tokio::io::repeat(0).take(32000)).await.unwrap();
     assert_eq!(&webm[..4], &[0x1a, 0x45, 0xdf, 0xa3]);
     assert!(webm.windows(8).any(|part| part == b"OpusHead"));
     let decoded = decode_audio(RecordingAudio::Bytes(webm)).await.unwrap();

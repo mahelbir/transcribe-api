@@ -35,8 +35,8 @@ const MODEL_SMART: &str = "gemini-smart";
 const MODEL_NATURAL: &str = "gemini-natural";
 const MODEL_DETAILED: &str = "gemini-detailed";
 const UPLOAD_RID_FIRST: usize = 10001;
-const RECORDING_SHORT_BYTES: usize = 60 * audio::BYTES_PER_SECOND;
-const CLIP_SECONDS: usize = 180;
+const RECORDING_SHORT_BYTES: u64 = 60 * audio::BYTES_PER_SECOND as u64;
+const CLIP_SECONDS: u64 = 180;
 
 #[derive(Clone, Copy)]
 struct UploadSettings {
@@ -62,7 +62,7 @@ impl UploadSettings {
         speed: None,
     };
 
-    fn for_recording(self, pcm_bytes: usize) -> Self {
+    fn for_recording(self, pcm_bytes: u64) -> Self {
         if pcm_bytes <= RECORDING_SHORT_BYTES {
             Self::SHORT
         } else {
@@ -70,7 +70,7 @@ impl UploadSettings {
         }
     }
 
-    fn upload_duration(&self, pcm_bytes: usize) -> Duration {
+    fn upload_duration(&self, pcm_bytes: u64) -> Duration {
         match self.speed {
             Some(speed) => {
                 Duration::from_secs_f64(pcm_bytes as f64 / audio::BYTES_PER_SECOND as f64) / speed
@@ -539,8 +539,8 @@ impl Gemini {
             MODEL_DETAILED => ("recognizer", Some(Vec::new()), UploadSettings::DETAILED),
             _ => return Err(Failure::UnsupportedModel),
         };
-        let pcm = while_connected(updates, audio::decode_audio(audio)).await?;
-        let seconds = |bytes: usize| bytes as f64 / audio::BYTES_PER_SECOND as f64;
+        let mut pcm = while_connected(updates, audio::decode_audio(audio)).await?;
+        let seconds = |bytes: u64| bytes as f64 / audio::BYTES_PER_SECOND as f64;
         let mut transcript = Transcript {
             word_parts: word_parts.filter(|_| matches!(mode, TranscriptionMode::Standard)),
             timing: matches!(mode, TranscriptionMode::Segments).then(|| TranscriptTiming {
@@ -552,10 +552,10 @@ impl Gemini {
         };
         let upload = upload.for_recording(pcm.len());
         let mut offset = 0;
-        for part in audio::split_pcm(pcm, CLIP_SECONDS) {
+        while let Some(part) = while_connected(updates, pcm.next_pcm(CLIP_SECONDS)).await? {
             let start = seconds(offset);
-            offset += part.len();
-            let upload_duration = upload.upload_duration(part.len());
+            offset += part.limit();
+            let upload_duration = upload.upload_duration(part.limit());
             let webm = while_connected(updates, audio::encode_webm(part)).await?;
             let clip = Clip {
                 seconds: start..seconds(offset),

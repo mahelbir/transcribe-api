@@ -28,6 +28,7 @@ After cloning, you can also use **Start with Docker** in the
 [launcher](#launcher) to build and start the container in the background.
 
 Compose uses the `recordings` volume for temporary audio files.
+Allow space for the original upload and about 110 MiB per hour of decoded audio.
 The server releases these files when the request finishes or is cancelled.
 
 ### Manual

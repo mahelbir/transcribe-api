@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::{net::TcpListener, sync::Notify};
+use tokio::{io::AsyncReadExt, net::TcpListener, sync::Notify};
 
 const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
 const CLIP_NATURAL: Clip<'_> = Clip {
@@ -332,7 +332,7 @@ const FINALS_DELAYED: Reply = Reply::Finals(
 );
 
 async fn silence(seconds: usize) -> Bytes {
-    audio::encode_webm(Bytes::from(vec![0; seconds * audio::BYTES_PER_SECOND]))
+    audio::encode_webm(tokio::io::repeat(0).take((seconds * audio::BYTES_PER_SECOND) as u64))
         .await
         .unwrap()
 }
@@ -393,6 +393,28 @@ async fn terminates_pending_session_when_stream_consumer_disconnects() {
     .unwrap();
     assert!(transcript.is_err());
     requests.assert_complete();
+}
+
+#[tokio::test]
+async fn rejects_a_broken_final_frame_before_contacting_gemini() {
+    let (provider, requests) = fixture(Reply::Denied, None, "en").await;
+    let mut audio = audio::tests::silent_flac(185).await;
+    audio.truncate(audio.len() - 5);
+    let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
+    let transcript = Dictation::new(provider)
+        .unwrap()
+        .transcribe_with(
+            audio,
+            Some(MODEL_DETAILED),
+            None,
+            TranscriptionMode::Streaming(updates),
+        )
+        .await;
+    assert_eq!(transcript.err(), Some(Failure::InvalidAudio));
+    assert!(deltas.recv().await.is_none());
+    assert_eq!(requests.key_fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(requests.openings.load(Ordering::SeqCst), 0);
+    assert!(requests.upload_times.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -504,7 +526,7 @@ async fn sends_short_recordings_without_pacing_on_every_model() {
 
 #[test]
 fn switches_to_model_upload_settings_only_after_one_minute() {
-    let boundary = 60 * audio::BYTES_PER_SECOND;
+    let boundary = 60 * audio::BYTES_PER_SECOND as u64;
     for (model, chunk_bytes, speed) in [
         (UploadSettings::SMART, 24_000, Some(6)),
         (UploadSettings::NATURAL, 64_000, Some(4)),
