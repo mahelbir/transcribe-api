@@ -32,6 +32,7 @@ const CLIP_NATURAL: Clip<'_> = Clip {
 #[derive(Clone, Copy)]
 enum Reply {
     Plain,
+    UploadPaused,
     Finals(&'static str, Option<&'static str>),
     Recording(&'static str, Duration),
     Gzip,
@@ -49,9 +50,11 @@ struct ChannelRequests {
     preflights: AtomicUsize,
     openings: AtomicUsize,
     upload_times: std::sync::Mutex<Vec<Vec<Instant>>>,
+    upload_started: Notify,
     upload_finished: Notify,
     release_reply: Notify,
     terminations: AtomicUsize,
+    termination_started: Notify,
 }
 
 impl ChannelRequests {
@@ -167,6 +170,10 @@ async fn fixture(
         };
         assert_eq!(fields["ofs"],index.to_string());
         let payload = &fields["req0___data__"];
+        if index == 1 && matches!(response, Reply::UploadPaused) {
+            uploads.upload_started.notify_one();
+            uploads.release_reply.notified().await;
+        }
         match (index, response) {
             (_, Reply::Finals(..)) => assert!(!payload.is_empty()),
             (0, Reply::Recording(recognizer, delay)) => {
@@ -260,6 +267,7 @@ async fn fixture(
                 let rid = format!("RID={}", 10001 + uploads);
                 assert!(query.split('&').any(|pair| pair == rid));
                 requests.terminations.fetch_add(1, Ordering::SeqCst);
+                requests.termination_started.notify_one();
                 if matches!(response, Reply::TerminationDelayed) {
                     std::future::pending::<()>().await;
                 }
@@ -335,6 +343,68 @@ async fn silence(seconds: usize) -> Bytes {
     audio::encode_webm(tokio::io::repeat(0).take((seconds * audio::BYTES_PER_SECOND) as u64))
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn prepares_the_next_clip_during_the_current_upload() {
+    let (provider, requests) = fixture(Reply::UploadPaused, None, "en").await;
+    let mut transcript = Transcript::default();
+    let prepare_next = async {
+        requests.upload_started.notified().await;
+        assert_eq!(requests.openings.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.terminations.load(Ordering::SeqCst), 0);
+        requests.release_reply.notify_one();
+        Ok("ready")
+    };
+    let prepared = tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.transcribe_clip(CLIP_NATURAL, "en", &mut transcript, prepare_next),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(prepared, "ready");
+    assert_eq!(transcript.text, "First part.");
+    requests.assert_complete();
+}
+
+#[tokio::test]
+async fn keeps_preparing_audio_during_slow_termination() {
+    let (provider, requests) = fixture(Reply::TerminationDelayed, None, "en").await;
+    let mut transcript = Transcript::default();
+    let prepare_next = async {
+        requests.termination_started.notified().await;
+        Ok(Instant::now())
+    };
+    let prepared_at = provider
+        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript, prepare_next)
+        .await
+        .unwrap();
+    assert!(prepared_at.elapsed() > Duration::from_secs(1));
+    requests.assert_complete();
+}
+
+#[tokio::test]
+async fn closes_the_active_session_if_preparation_fails() {
+    let (provider, requests) = fixture(FINALS_DELAYED, None, "en").await;
+    let mut transcript = Transcript::default();
+    let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
+    let clip = Clip {
+        updates: Some(&updates),
+        ..CLIP_NATURAL
+    };
+    let prepare_next = async {
+        assert_eq!(deltas.recv().await.as_deref(), Some("Bugün"));
+        Err::<(), _>(Failure::Unavailable)
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.transcribe_clip(clip, "en", &mut transcript, prepare_next),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Err(Failure::Unavailable));
+    requests.assert_complete();
 }
 
 #[tokio::test]
@@ -615,17 +685,31 @@ async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
     }
 }
 
+impl Gemini {
+    async fn transcribe_sample(
+        &self,
+        language: &str,
+        transcript: &mut Transcript,
+    ) -> Result<(), Failure> {
+        self.transcribe_clip(
+            CLIP_NATURAL,
+            language,
+            transcript,
+            std::future::ready(Ok(())),
+        )
+        .await
+    }
+}
+
 #[tokio::test]
 async fn refreshes_a_rejected_web_key_on_the_next_request_without_replaying_audio() {
     let (provider, received) = fixture(Reply::KeyRejected, None, "en").await;
     let mut transcript = Transcript::default();
-    let first = provider
-        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
-        .await;
+    let first = provider.transcribe_sample("en", &mut transcript).await;
     assert_eq!(first, Err(Failure::Authentication));
     assert!(received.upload_times.lock().unwrap().is_empty());
     provider
-        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
+        .transcribe_sample("en", &mut transcript)
         .await
         .unwrap();
     assert_eq!(received.key_fetches.load(Ordering::SeqCst), 2);
@@ -638,7 +722,7 @@ async fn sends_config_audio_and_finish_and_reads_the_channel() {
     let (provider, received) = fixture(Reply::Plain, None, "en").await;
     let mut transcript = Transcript::default();
     provider
-        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
+        .transcribe_sample("en", &mut transcript)
         .await
         .unwrap();
     assert_eq!(transcript.text, "First part.");
@@ -651,9 +735,7 @@ async fn rejects_incomplete_or_oversized_replies_and_closes_the_channel() {
     for reply in [Reply::Gap, Reply::Oversized] {
         let (provider, received) = fixture(reply, None, "en").await;
         let mut transcript = Transcript::default();
-        let outcome = provider
-            .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
-            .await;
+        let outcome = provider.transcribe_sample("en", &mut transcript).await;
         assert_eq!(outcome, Err(Failure::Upstream));
         received.assert_complete();
     }
@@ -666,7 +748,7 @@ async fn uses_the_captured_user_agent_with_an_explicit_session() {
     let (provider, received) = fixture(Reply::Gzip, Some(file.path()), "en").await;
     let mut transcript = Transcript::default();
     provider
-        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
+        .transcribe_sample("en", &mut transcript)
         .await
         .unwrap();
     received.assert_complete();
@@ -677,7 +759,7 @@ async fn preserves_the_regional_language_and_decodes_gzip() {
     let (provider, _) = fixture(Reply::Gzip, None, "en-US").await;
     let mut transcript = Transcript::default();
     provider
-        .transcribe_clip(CLIP_NATURAL, "en-US", &mut transcript)
+        .transcribe_sample("en-US", &mut transcript)
         .await
         .unwrap();
     assert_eq!(transcript.text, "First part.");
@@ -687,9 +769,7 @@ async fn preserves_the_regional_language_and_decodes_gzip() {
 async fn stops_before_opening_a_channel_when_preflight_fails() {
     let (provider, received) = fixture(Reply::Denied, None, "en").await;
     let mut transcript = Transcript::default();
-    let outcome = provider
-        .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
-        .await;
+    let outcome = provider.transcribe_sample("en", &mut transcript).await;
     assert_eq!(outcome, Err(Failure::Authentication));
     assert_eq!(received.preflights.load(Ordering::SeqCst), 1);
     assert_eq!(received.openings.load(Ordering::SeqCst), 0);
@@ -702,7 +782,7 @@ async fn keeps_the_transcript_when_termination_fails_or_times_out() {
         let (provider, received) = fixture(reply, None, "en").await;
         let mut transcript = Transcript::default();
         provider
-            .transcribe_clip(CLIP_NATURAL, "en", &mut transcript)
+            .transcribe_sample("en", &mut transcript)
             .await
             .unwrap();
         assert_eq!(transcript.text, "First part.");

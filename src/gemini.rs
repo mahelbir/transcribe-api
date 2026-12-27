@@ -340,29 +340,50 @@ impl Gemini {
         Err(Failure::Upstream)
     }
 
-    async fn transcribe_clip(
+    async fn transcribe_clip<T>(
         &self,
         clip: Clip<'_>,
         language: &str,
         transcript: &mut Transcript,
-    ) -> Result<(), Failure> {
+        prepare_next: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
         let deadline = Instant::now() + Duration::from_secs(120);
         let opening = while_connected(clip.updates, self.open_channel(language));
         let channel = timeout_at(deadline, opening)
             .await
             .map_err(|_| Failure::Timeout)??;
         let mut next_rid = UPLOAD_RID_FIRST;
+        let mut prepare_next = Box::pin(prepare_next);
         let exchange = while_connected(clip.updates, async {
-            tokio::try_join!(
-                biased;
-                channel.receive(transcript, &clip),
-                channel.upload(&clip, &mut next_rid)
-            )
+            let transfer = async {
+                tokio::try_join!(
+                    biased;
+                    channel.receive(transcript, &clip),
+                    channel.upload(&clip, &mut next_rid)
+                )
+            };
+            tokio::pin!(transfer);
+            tokio::select! {
+                response = &mut transfer => {
+                    response?;
+                    Ok(None)
+                }
+                prepared = &mut prepare_next => {
+                    let prepared = prepared?;
+                    transfer.await?;
+                    Ok(Some(prepared))
+                }
+            }
         });
         let transfer = timeout_at(deadline, exchange).await;
-        channel.terminate(next_rid).await;
-        transfer.map_err(|_| Failure::Timeout)??;
-        Ok(())
+        let finish_preparation = async move {
+            match transfer.map_err(|_| Failure::Timeout)?? {
+                Some(prepared) => Ok(prepared),
+                None => while_connected(clip.updates, prepare_next).await,
+            }
+        };
+        let (prepared, ()) = tokio::join!(biased; finish_preparation, channel.terminate(next_rid));
+        prepared
     }
 }
 
@@ -552,20 +573,25 @@ impl Gemini {
         };
         let upload = upload.for_recording(pcm.len());
         let mut offset = 0;
-        while let Some(part) = while_connected(updates, pcm.next_pcm(CLIP_SECONDS)).await? {
+        let mut next = while_connected(updates, pcm.next_webm(CLIP_SECONDS)).await?;
+        while let Some((pcm_bytes, webm)) = next {
             let start = seconds(offset);
-            offset += part.limit();
-            let upload_duration = upload.upload_duration(part.limit());
-            let webm = while_connected(updates, audio::encode_webm(part)).await?;
+            offset += pcm_bytes;
             let clip = Clip {
                 seconds: start..seconds(offset),
                 updates,
                 recognizer,
                 webm: &webm,
                 chunk_bytes: upload.chunk_bytes,
-                upload_duration,
+                upload_duration: upload.upload_duration(pcm_bytes),
             };
-            self.transcribe_clip(clip, &language, &mut transcript)
+            next = self
+                .transcribe_clip(
+                    clip,
+                    &language,
+                    &mut transcript,
+                    pcm.next_webm(CLIP_SECONDS),
+                )
                 .await?;
         }
         Ok(transcript)

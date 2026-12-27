@@ -118,7 +118,15 @@ impl DecodedAudio {
         self.bytes
     }
 
-    pub async fn next_pcm(
+    pub async fn next_webm(&mut self, clip_seconds: u64) -> Result<Option<(u64, Bytes)>, Failure> {
+        let Some(pcm) = self.next_pcm(clip_seconds).await? else {
+            return Ok(None);
+        };
+        let length = pcm.limit();
+        Ok(Some((length, encode_webm(pcm).await?)))
+    }
+
+    async fn next_pcm(
         &mut self,
         clip_seconds: u64,
     ) -> Result<Option<Take<&mut tokio::fs::File>>, Failure> {
