@@ -18,6 +18,7 @@ use subtle::ConstantTimeEq;
 use tower_http::cors::{Any, CorsLayer};
 
 pub const HEALTH_PATH: &str = "/";
+pub const HEALTH_BODY: &str = r#"{"status":"ok"}"#;
 
 fn has_api_key(headers: &HeaderMap, transcribe_api_key: &str) -> bool {
     let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
@@ -36,14 +37,11 @@ fn has_api_key(headers: &HeaderMap, transcribe_api_key: &str) -> bool {
 }
 
 async fn check_api_key(
-    State(transcribe_api_key): State<Option<Arc<str>>>,
+    State(transcribe_api_key): State<Arc<str>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(api_key) = transcribe_api_key
-        && request.uri().path() != HEALTH_PATH
-        && !has_api_key(request.headers(), &api_key)
-    {
+    if !has_api_key(request.headers(), &transcribe_api_key) {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -67,19 +65,22 @@ pub fn router_with_api_key(
     apis: Router<Arc<Dictation>>,
     transcribe_api_key: Option<&str>,
 ) -> Router {
-    let transcribe_api_key = transcribe_api_key
-        .filter(|api_key| !api_key.trim().is_empty())
-        .map(Arc::<str>::from);
-    apis.route(HEALTH_PATH, get(async || Json(json!({"status": "ok"}))))
-        .layer(middleware::from_fn_with_state(
-            transcribe_api_key,
+    let apis = match transcribe_api_key.filter(|api_key| !api_key.trim().is_empty()) {
+        Some(api_key) => apis.layer(middleware::from_fn_with_state(
+            Arc::<str>::from(api_key),
             check_api_key,
-        ))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods([Method::GET, Method::HEAD, Method::POST])
-                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
-        )
-        .with_state(dictation)
+        )),
+        None => apis,
+    };
+    apis.route(
+        HEALTH_PATH,
+        get(async || ([(header::CONTENT_TYPE, "application/json")], HEALTH_BODY)),
+    )
+    .layer(
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods([Method::GET, Method::HEAD, Method::POST])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
+    )
+    .with_state(dictation)
 }

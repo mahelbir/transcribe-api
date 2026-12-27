@@ -306,6 +306,23 @@ async fn serve_with_provider(provider: impl Provider, transcribe_api_key: Option
 }
 
 #[tokio::test]
+async fn health_probe_rejects_an_unrelated_homepage() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let app = axum::Router::new().route("/", axum::routing::get(async || r#"{"status":"no"}"#));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let probe = tokio::process::Command::new(env!("CARGO_BIN_EXE_transcribe-api"))
+        .current_dir(tempfile::tempdir().unwrap().path())
+        .env_clear()
+        .args(["--port", &port, "--health-check"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!probe.status.success());
+    assert!(probe.stdout.is_empty());
+}
+
+#[tokio::test]
 async fn reports_health_and_lists_gemini_models_with_the_default_first() {
     let base = serve().await;
     let client = Client::new();

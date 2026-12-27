@@ -8,7 +8,7 @@ use std::{
 
 use tokio::net::TcpListener;
 use transcribe_api::{
-    HEALTH_PATH, dictation::Dictation, gemini::Gemini, openai, router_with_api_key,
+    HEALTH_BODY, HEALTH_PATH, dictation::Dictation, gemini::Gemini, openai, router_with_api_key,
 };
 
 fn print_api_url(address: SocketAddr) {
@@ -28,7 +28,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .get(format!("http://{address}{HEALTH_PATH}"))
             .send()
             .await?;
-        if !response.status().is_success() {
+        if response.status() != reqwest::StatusCode::OK
+            || response.content_length() != Some(HEALTH_BODY.len() as u64)
+            || response.bytes().await? != HEALTH_BODY
+        {
             return Err("Local health check failed".into());
         }
         print_api_url(address);

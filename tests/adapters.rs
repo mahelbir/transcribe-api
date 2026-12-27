@@ -235,6 +235,24 @@ async fn serve_app(app: Router) -> String {
 }
 
 #[tokio::test]
+async fn requires_the_api_key_for_other_methods_at_the_health_path() {
+    let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
+    let apis = Router::new().route("/", post(async || "accepted"));
+    let base = serve_app(router_with_api_key(dictation, apis, Some("test-key"))).await;
+    let client = Client::new();
+    assert_eq!(client.get(&base).send().await.unwrap().status(), 200);
+    assert_eq!(client.head(&base).send().await.unwrap().status(), 200);
+    assert_eq!(client.post(&base).send().await.unwrap().status(), 401);
+    let response = client
+        .post(&base)
+        .bearer_auth("test-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), "accepted");
+}
+
+#[tokio::test]
 async fn authenticates_desktop_requests_across_api_formats() {
     let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
     let api_key = "test-only-key";
