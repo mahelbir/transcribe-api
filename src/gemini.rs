@@ -23,8 +23,8 @@ use tokio::{
 use crate::{
     audio,
     dictation::{
-        DictationError as Failure, Provider, Recording, Transcript, TranscriptTiming,
-        TranscriptionMode, while_connected,
+        DictationError as Failure, Provider, Recording, RecordingAudio, Transcript,
+        TranscriptTiming, TranscriptionMode, while_connected,
     },
 };
 use protocol::Frames;
@@ -495,25 +495,57 @@ impl Provider for Gemini {
         recording: Recording,
         mode: TranscriptionMode,
     ) -> Result<Transcript, Failure> {
+        self.transcribe_audio(
+            RecordingAudio::Bytes(recording.audio),
+            recording.model,
+            recording.language,
+            mode,
+        )
+        .await
+    }
+
+    async fn transcribe_file(
+        &self,
+        recording: Recording<std::fs::File>,
+        mode: TranscriptionMode,
+    ) -> Result<Transcript, Failure> {
+        self.transcribe_audio(
+            RecordingAudio::File(recording.audio),
+            recording.model,
+            recording.language,
+            mode,
+        )
+        .await
+    }
+}
+
+impl Gemini {
+    async fn transcribe_audio(
+        &self,
+        audio: RecordingAudio,
+        model: &str,
+        language: String,
+        mode: TranscriptionMode,
+    ) -> Result<Transcript, Failure> {
         let updates = match &mode {
             TranscriptionMode::Standard => None,
             TranscriptionMode::Streaming(updates) => Some(updates),
-            TranscriptionMode::Segments if recording.model == MODEL_DETAILED => None,
+            TranscriptionMode::Segments if model == MODEL_DETAILED => None,
             TranscriptionMode::Segments => return Err(Failure::UnsupportedMode),
         };
-        let (recognizer, word_parts, upload) = match recording.model {
+        let (recognizer, word_parts, upload) = match model {
             MODEL_SMART => ("beyond-a2a-recognizer", None, UploadSettings::SMART),
             MODEL_NATURAL => ("intelligent-dictation", None, UploadSettings::NATURAL),
             MODEL_DETAILED => ("recognizer", Some(Vec::new()), UploadSettings::DETAILED),
             _ => return Err(Failure::UnsupportedModel),
         };
-        let pcm = while_connected(updates, audio::decode_audio(recording.audio)).await?;
+        let pcm = while_connected(updates, audio::decode_audio(audio)).await?;
         let seconds = |bytes: usize| bytes as f64 / audio::BYTES_PER_SECOND as f64;
         let mut transcript = Transcript {
             word_parts: word_parts.filter(|_| matches!(mode, TranscriptionMode::Standard)),
             timing: matches!(mode, TranscriptionMode::Segments).then(|| TranscriptTiming {
                 duration: seconds(pcm.len()),
-                language: recording.language.clone(),
+                language: language.clone(),
                 segments: Vec::new(),
             }),
             ..Transcript::default()
@@ -533,7 +565,7 @@ impl Provider for Gemini {
                 chunk_bytes: upload.chunk_bytes,
                 upload_duration,
             };
-            self.transcribe_clip(clip, &recording.language, &mut transcript)
+            self.transcribe_clip(clip, &language, &mut transcript)
                 .await?;
         }
         Ok(transcript)

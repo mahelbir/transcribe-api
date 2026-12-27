@@ -18,7 +18,9 @@ async fn decodes_recordings_longer_than_thirty_minutes() {
         .await
         .unwrap();
     assert!(encoded.status.success());
-    let decoded = decode_audio(encoded.stdout.into()).await.unwrap();
+    let decoded = decode_audio(RecordingAudio::Bytes(encoded.stdout.into()))
+        .await
+        .unwrap();
     let recording_bytes = 1801 * BYTES_PER_SECOND;
     assert_eq!(decoded.len(), recording_bytes);
 }
@@ -45,7 +47,9 @@ async fn preserves_samples_across_timestamp_gaps() {
         .await
         .unwrap();
     assert!(encoded.status.success());
-    let audio = decode_audio(encoded.stdout.into()).await.unwrap();
+    let audio = decode_audio(RecordingAudio::Bytes(encoded.stdout.into()))
+        .await
+        .unwrap();
     assert!(audio.len().abs_diff(96_000) < 1024);
 }
 
@@ -75,6 +79,6 @@ async fn converts_pcm_to_webm_opus_without_a_deadline() {
     let webm = encode_webm(Bytes::from(vec![0; 32000])).await.unwrap();
     assert_eq!(&webm[..4], &[0x1a, 0x45, 0xdf, 0xa3]);
     assert!(webm.windows(8).any(|part| part == b"OpusHead"));
-    let decoded = decode_audio(webm).await.unwrap();
+    let decoded = decode_audio(RecordingAudio::Bytes(webm)).await.unwrap();
     assert!(decoded.len().abs_diff(32000) < 1024);
 }

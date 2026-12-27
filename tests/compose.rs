@@ -51,6 +51,13 @@ fn compose_uses_the_same_port_and_settings_as_the_server() {
         project["services"]["transcribe-api"].take()
     };
     let defaults = config(&mut compose);
+    assert_eq!(defaults["read_only"], true);
+    assert!(defaults["tmpfs"].is_null());
+    assert!(defaults["volumes"].as_array().is_some_and(|volumes| {
+        volumes.iter().any(|mount| {
+            mount["type"] == "volume" && mount["target"] == "/tmp" && mount["read_only"] != true
+        })
+    }));
     assert_eq!(defaults["environment"]["PORT"], "7718");
     assert_eq!(defaults["environment"]["GEMINI_COOKIE"], "a=one; b=two#3");
     let service = config(compose.envs(settings));

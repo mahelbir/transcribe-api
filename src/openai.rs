@@ -77,7 +77,7 @@ async fn transcription_response(
         ResponseFormat::Text | ResponseFormat::Json => TranscriptionMode::Standard,
     };
     let transcript = dictation
-        .transcribe_with(
+        .transcribe_audio(
             request.audio,
             request.model.as_deref(),
             request.language,

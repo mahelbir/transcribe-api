@@ -12,9 +12,12 @@ services:
       - GEMINI_COOKIE
     init: true
     read_only: true
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    volumes:
+      - recordings:/tmp
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+
+volumes:
+  recordings:

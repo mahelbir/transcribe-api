@@ -27,6 +27,9 @@ docker compose up -d --build --wait
 After cloning, you can also use **Start with Docker** in the
 [launcher](#launcher) to build and start the container in the background.
 
+Compose uses the `recordings` volume for temporary audio files.
+The server releases these files when the request finishes or is cancelled.
+
 ### Manual
 
 **Requirements**

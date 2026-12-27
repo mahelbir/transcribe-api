@@ -1,13 +1,13 @@
-use std::{
-    io::{self, Seek, Write},
-    process::Stdio,
-    time::Duration,
-};
+use std::{fs::File, process::Stdio, time::Duration};
 
 use bytes::Bytes;
-use tokio::{process::Command, task};
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    process::Command,
+    task,
+};
 
-use crate::dictation::DictationError as Failure;
+use crate::dictation::{DictationError as Failure, RecordingAudio};
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +16,31 @@ pub const SAMPLE_RATE: u32 = 16_000;
 pub(crate) const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
 pub const BYTES_PER_SECOND: usize = SAMPLE_RATE as usize * 2;
 const CONFIG_ERROR: Failure = Failure::Unavailable;
+
+pub async fn temporary_file() -> Result<tokio::fs::File, Failure> {
+    task::spawn_blocking(tempfile::tempfile)
+        .await
+        .map_err(|_| CONFIG_ERROR)?
+        .map(tokio::fs::File::from_std)
+        .map_err(|_| CONFIG_ERROR)
+}
+
+pub async fn finish_file(mut file: tokio::fs::File) -> Result<File, Failure> {
+    file.flush().await.map_err(|_| CONFIG_ERROR)?;
+    file.rewind().await.map_err(|_| CONFIG_ERROR)?;
+    Ok(file.into_std().await)
+}
+
+async fn recording_file(audio: RecordingAudio) -> Result<File, Failure> {
+    match audio {
+        RecordingAudio::File(file) => Ok(file),
+        RecordingAudio::Bytes(bytes) => {
+            let mut file = temporary_file().await?;
+            file.write_all(&bytes).await.map_err(|_| CONFIG_ERROR)?;
+            finish_file(file).await
+        }
+    }
+}
 
 fn create_ffmpeg_command() -> Command {
     let mut ffmpeg = Command::new("ffmpeg");
@@ -27,20 +52,12 @@ fn create_ffmpeg_command() -> Command {
 }
 
 async fn convert(
-    audio: Bytes,
+    audio: RecordingAudio,
     input: &[&str],
     output: &[&str],
     conversion_error: Failure,
 ) -> Result<Bytes, Failure> {
-    let source = task::spawn_blocking(move || -> io::Result<_> {
-        let mut temp = tempfile::tempfile()?;
-        temp.write_all(&audio)?;
-        temp.rewind()?;
-        Ok(temp)
-    })
-    .await
-    .map_err(|_| CONFIG_ERROR)?
-    .map_err(|_| CONFIG_ERROR)?;
+    let source = recording_file(audio).await?;
     let mut ffmpeg = create_ffmpeg_command();
     ffmpeg
         .kill_on_drop(true)
@@ -77,7 +94,7 @@ async fn convert(
     Ok(converted.stdout.into())
 }
 
-pub async fn decode_audio(audio: Bytes) -> Result<Bytes, Failure> {
+pub async fn decode_audio(audio: RecordingAudio) -> Result<Bytes, Failure> {
     convert(
         audio,
         &["-format_whitelist", "mov,mp3,wav,flac,ogg,matroska,aac"],
@@ -115,7 +132,7 @@ pub fn split_pcm(mut pcm: Bytes, clip_seconds: usize) -> Vec<Bytes> {
 
 pub async fn encode_webm(pcm: Bytes) -> Result<Bytes, Failure> {
     convert(
-        pcm,
+        RecordingAudio::Bytes(pcm),
         &["-f", "s16le", "-ar", &SAMPLE_RATE.to_string(), "-ac", "1"],
         &[
             "-c:a",

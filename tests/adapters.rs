@@ -100,6 +100,39 @@ async fn rejects_segments_before_transcribing_with_an_unsupported_provider() {
 }
 
 #[tokio::test]
+async fn releases_the_upload_before_calling_a_byte_based_provider() {
+    struct FileObserver(std::fs::File);
+
+    impl Provider for FileObserver {
+        const ID: &'static str = "observer";
+        const MODEL_DEFAULT: &'static str = "observer-test";
+
+        async fn transcribe(&self, recording: Recording) -> Result<Transcript, DictationError> {
+            assert_eq!(recording.audio, "sample");
+            self.0.try_lock().expect("the upload is still open");
+            Ok(Transcript::default())
+        }
+    }
+
+    let upload = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(upload.path(), "sample").unwrap();
+    let file = upload.reopen().unwrap();
+    file.try_lock().unwrap();
+    let provider = FileObserver(upload.reopen().unwrap());
+    provider
+        .transcribe_file(
+            Recording {
+                audio: file,
+                language: "en".into(),
+                model: FileObserver::MODEL_DEFAULT,
+            },
+            TranscriptionMode::Standard,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn streams_the_final_text_once_for_a_provider_without_updates() {
     let dictation = Dictation::new(OtherProvider).unwrap();
     let (updates, mut reader) = tokio::sync::mpsc::channel(2);

@@ -15,7 +15,7 @@ pub(super) async fn transcribe(
     let (updates, receiver) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         dictation
-            .transcribe_with(
+            .transcribe_audio(
                 request.audio,
                 request.model.as_deref(),
                 request.language,

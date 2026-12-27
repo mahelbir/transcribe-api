@@ -207,6 +207,61 @@ fn rejects_non_unicode_api_keys_instead_of_disabling_authentication() {
 }
 
 #[tokio::test]
+async fn forwards_a_rewound_file_with_options_sent_after_the_audio() {
+    struct FileProvider;
+
+    impl Provider for FileProvider {
+        const ID: &'static str = "file";
+        const MODEL_DEFAULT: &'static str = "file-test";
+
+        async fn transcribe(&self, _: Recording) -> Result<Transcript, DictationError> {
+            panic!("expected a file-backed upload")
+        }
+
+        async fn transcribe_file(
+            &self,
+            recording: Recording<std::fs::File>,
+            mode: TranscriptionMode,
+        ) -> Result<Transcript, DictationError> {
+            assert_eq!(recording.language, "tr");
+            let mut file = tokio::fs::File::from_std(recording.audio);
+            let mut sample = [0; 6];
+            file.read_exact(&mut sample).await.unwrap();
+            assert_eq!(&sample, b"sample");
+            if let TranscriptionMode::Streaming(updates) = mode {
+                updates.send("ok".into()).await.unwrap();
+            }
+            Ok(Transcript {
+                text: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let base = serve_with_provider(FileProvider, None).await;
+    for stream in ["false", "true"] {
+        let form = multipart::Form::new()
+            .text("file", "sample")
+            .text("model", "file-test-tr")
+            .text("stream", stream);
+        let response = Client::new()
+            .post(format!("{base}/openai/v1/audio/transcriptions"))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        if stream == "true" {
+            let events = stream_events(&response.text().await.unwrap());
+            assert_eq!(events[0]["delta"], "ok");
+            assert_eq!(events[1]["text"], "ok");
+        } else {
+            assert_eq!(response.json::<Value>().await.unwrap()["text"], "ok");
+        }
+    }
+}
+
+#[tokio::test]
 async fn forwards_uploads_larger_than_25_mib_to_the_provider() {
     let base = serve_with_provider(UploadProvider, None).await;
     let file_size = 26 * 1024 * 1024;
@@ -677,6 +732,21 @@ impl Provider for UploadProvider {
     async fn transcribe(&self, recording: Recording) -> Result<Transcript, DictationError> {
         Ok(Transcript {
             text: recording.audio.len().to_string(),
+            ..Default::default()
+        })
+    }
+
+    async fn transcribe_file(
+        &self,
+        recording: Recording<std::fs::File>,
+        _: TranscriptionMode,
+    ) -> Result<Transcript, DictationError> {
+        let mut file = tokio::fs::File::from_std(recording.audio);
+        let size = tokio::io::copy(&mut file, &mut tokio::io::sink())
+            .await
+            .unwrap();
+        Ok(Transcript {
+            text: size.to_string(),
             ..Default::default()
         })
     }

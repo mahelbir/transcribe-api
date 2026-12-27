@@ -1,7 +1,7 @@
-use std::{pin::Pin, sync::Arc};
+use std::{fs::File, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::{io::AsyncReadExt, sync::mpsc};
 
 pub const LANGUAGE_DEFAULT: &str = "en";
 
@@ -29,8 +29,13 @@ pub fn parse_language(language: &str) -> Result<Language, &'static str> {
     Ok(Language(language.to_owned()))
 }
 
-pub struct Recording {
-    pub audio: Bytes,
+pub(crate) enum RecordingAudio {
+    Bytes(Bytes),
+    File(File),
+}
+
+pub struct Recording<Audio = Bytes> {
+    pub audio: Audio,
     pub language: String,
     pub model: &'static str,
 }
@@ -98,6 +103,37 @@ pub trait Provider: Send + Sync + 'static {
         recording: Recording,
     ) -> impl Future<Output = Result<Transcript, DictationError>> + Send;
 
+    fn transcribe_file(
+        &self,
+        recording: Recording<File>,
+        mode: TranscriptionMode,
+    ) -> impl Future<Output = Result<Transcript, DictationError>> + Send {
+        async move {
+            let updates = match &mode {
+                TranscriptionMode::Streaming(updates) => Some(updates),
+                _ => None,
+            };
+            let mut file = tokio::fs::File::from_std(recording.audio);
+            let mut audio = Vec::new();
+            while_connected(updates, async {
+                file.read_to_end(&mut audio)
+                    .await
+                    .map_err(|_| DictationError::Unavailable)
+            })
+            .await?;
+            drop(file);
+            self.transcribe_with(
+                Recording {
+                    audio: audio.into(),
+                    language: recording.language,
+                    model: recording.model,
+                },
+                mode,
+            )
+            .await
+        }
+    }
+
     fn transcribe_with(
         &self,
         recording: Recording,
@@ -130,7 +166,7 @@ type TranscriptionFuture<'a> =
 trait Transcriber: Send + Sync {
     fn transcribe_boxed(
         &self,
-        recording: Recording,
+        recording: Recording<RecordingAudio>,
         mode: TranscriptionMode,
     ) -> TranscriptionFuture<'_>;
 }
@@ -138,10 +174,32 @@ trait Transcriber: Send + Sync {
 impl<P: Provider> Transcriber for P {
     fn transcribe_boxed(
         &self,
-        recording: Recording,
+        recording: Recording<RecordingAudio>,
         mode: TranscriptionMode,
     ) -> TranscriptionFuture<'_> {
-        Box::pin(self.transcribe_with(recording, mode))
+        let Recording {
+            audio,
+            language,
+            model,
+        } = recording;
+        match audio {
+            RecordingAudio::Bytes(audio) => Box::pin(self.transcribe_with(
+                Recording {
+                    audio,
+                    language,
+                    model,
+                },
+                mode,
+            )),
+            RecordingAudio::File(audio) => Box::pin(self.transcribe_file(
+                Recording {
+                    audio,
+                    language,
+                    model,
+                },
+                mode,
+            )),
+        }
     }
 }
 
@@ -279,11 +337,22 @@ impl Dictation {
         language: Option<Language>,
         mode: TranscriptionMode,
     ) -> Result<Transcript, DictationError> {
+        self.transcribe_audio(RecordingAudio::Bytes(audio), model_id, language, mode)
+            .await
+    }
+
+    pub(crate) async fn transcribe_audio(
+        &self,
+        audio: RecordingAudio,
+        model_id: Option<&str>,
+        language: Option<Language>,
+        mode: TranscriptionMode,
+    ) -> Result<Transcript, DictationError> {
         let (model, model_language) = self.select_model(model_id, &mode)?;
         let language = language
             .or(model_language)
             .unwrap_or_else(|| self.language_default.clone());
-        if audio.is_empty() {
+        if matches!(&audio, RecordingAudio::Bytes(bytes) if bytes.is_empty()) {
             return Err(DictationError::MissingAudio);
         }
         let recording = Recording {

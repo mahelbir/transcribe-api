@@ -2,9 +2,13 @@ use std::collections::HashSet;
 
 use axum::extract::Multipart;
 use bytes::Bytes;
+use tokio::io::AsyncWriteExt;
 
 use super::error::Failure;
-use crate::dictation::{Language, parse_language};
+use crate::{
+    audio,
+    dictation::{DictationError, Language, RecordingAudio, parse_language},
+};
 
 const IGNORED_FIELDS: [&str; 3] = ["prompt", "temperature", "keywords"];
 const FORM_FIELDS: [&str; 7] = [
@@ -25,7 +29,7 @@ pub enum ResponseFormat {
 }
 
 pub struct TranscriptionRequest {
-    pub audio: Bytes,
+    pub audio: RecordingAudio,
     pub model: Option<String>,
     pub language: Option<Language>,
     pub format: ResponseFormat,
@@ -36,12 +40,12 @@ pub struct TranscriptionRequest {
 impl TranscriptionRequest {
     pub async fn parse(mut form: Multipart) -> Result<Self, Failure> {
         let mut model = None;
-        let mut audio = Bytes::new();
+        let mut audio = RecordingAudio::Bytes(Bytes::new());
         let mut language = None;
         let mut format = ResponseFormat::Json;
         let mut stream = false;
         let mut fields = HashSet::new();
-        while let Some(field) = form.next_field().await? {
+        while let Some(mut field) = form.next_field().await? {
             let field_name = match field.name() {
                 Some("languages[]") => "languages",
                 Some("keywords[]") => "keywords",
@@ -65,11 +69,21 @@ impl TranscriptionRequest {
             if IGNORED_FIELDS.contains(&name) {
                 continue;
             }
-            let content = field.bytes().await?;
             if name == "file" {
-                audio = content;
+                let mut file = audio::temporary_file().await?;
+                let mut empty = true;
+                while let Some(chunk) = field.chunk().await? {
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|_| DictationError::Unavailable)?;
+                    empty &= chunk.is_empty();
+                }
+                if !empty {
+                    audio = RecordingAudio::File(audio::finish_file(file).await?);
+                }
                 continue;
             }
+            let content = field.bytes().await?;
             let option = std::str::from_utf8(&content)
                 .map_err(|_| Failure::invalid(name, "Expected UTF-8."))?
                 .trim();
