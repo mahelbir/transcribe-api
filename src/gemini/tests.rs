@@ -45,7 +45,7 @@ struct ChannelRequests {
     key_fetches: AtomicUsize,
     preflights: AtomicUsize,
     openings: AtomicUsize,
-    upload_times: std::sync::Mutex<Vec<Instant>>,
+    upload_times: std::sync::Mutex<Vec<Vec<Instant>>>,
     upload_finished: Notify,
     terminations: AtomicUsize,
 }
@@ -54,7 +54,7 @@ impl ChannelRequests {
     fn assert_complete(&self) {
         assert_eq!(self.preflights.load(Ordering::SeqCst), 1);
         assert_eq!(self.openings.load(Ordering::SeqCst), 1);
-        assert_eq!(self.upload_times.lock().unwrap().len(), 3);
+        assert_eq!(self.upload_times.lock().unwrap()[0].len(), 3);
         assert_eq!(self.terminations.load(Ordering::SeqCst), 1);
     }
 }
@@ -151,12 +151,13 @@ async fn fixture(
     let replies = received.clone();
     let route = post(async move |Form(fields): Form<HashMap<String,String>>| {
         if fields["count"] == "0" {
-            uploads.upload_times.lock().unwrap().clear();
+            uploads.upload_times.lock().unwrap().push(Vec::new());
             let body = r#"[[0,["c","session","",8,15,30000]]]"#;
             return ([("x-http-session-id","sample")],format!("{}\n{body}",body.len()));
         }
         let index = {
-            let mut upload_times = uploads.upload_times.lock().unwrap();
+            let mut sessions = uploads.upload_times.lock().unwrap();
+            let upload_times = sessions.last_mut().unwrap();
             upload_times.push(Instant::now());
             upload_times.len() - 1
         };
@@ -165,7 +166,7 @@ async fn fixture(
         match (index, response) {
             (0, Reply::Recording(recognizer, delay)) => {
                 assert_eq!(payload, &protocol::settings(recognizer, language));
-                if !delay.is_zero() {
+                if !delay.is_zero() && uploads.openings.load(Ordering::SeqCst) == 1 {
                     tokio::time::pause();
                     tokio::time::advance(delay).await;
                     tokio::time::resume();
@@ -240,7 +241,7 @@ async fn fixture(
             if terminate {
                 assert_eq!(request.method(), reqwest::Method::POST);
                 assert!(query.split('&').any(|pair| pair == "SID=session"));
-                let uploads = requests.upload_times.lock().unwrap().len();
+                let uploads = requests.upload_times.lock().unwrap().last().unwrap().len();
                 let rid = format!("RID={}", 10001 + uploads);
                 assert!(query.split('&').any(|pair| pair == rid));
                 requests.terminations.fetch_add(1, Ordering::SeqCst);
@@ -333,7 +334,8 @@ async fn assert_single_session(
     assert_eq!(transcript.text, "First part.");
     assert_eq!(received.openings.load(Ordering::SeqCst), 1);
     assert_eq!(received.terminations.load(Ordering::SeqCst), 1);
-    let upload_times = received.upload_times.lock().unwrap();
+    let sessions = received.upload_times.lock().unwrap();
+    let upload_times = &sessions[0];
     let packets = webm_bytes.div_ceil(chunk_bytes);
     assert_eq!(upload_times.len(), packets + 2);
     let last = upload_times[packets] - upload_times[0];
@@ -395,10 +397,12 @@ async fn joins_sessions_after_three_minutes_for_every_model() {
     let audio = audio::encode_webm(Bytes::from(vec![0; 181 * audio::BYTES_PER_SECOND]))
         .await
         .unwrap();
-    for (model, recognizer, delay) in [
-        (MODEL_SMART, "beyond-a2a-recognizer", 30),
-        (MODEL_NATURAL, RECOGNIZER_NATURAL, 45),
-        (MODEL_DETAILED, "recognizer", 0),
+    let first_silent_cut = Duration::from_millis(175_025);
+    let tail_duration = Duration::from_secs(181) - first_silent_cut;
+    for (model, recognizer, delay, tail_upload) in [
+        (MODEL_SMART, "beyond-a2a-recognizer", 30, tail_duration / 6),
+        (MODEL_NATURAL, RECOGNIZER_NATURAL, 45, tail_duration / 4),
+        (MODEL_DETAILED, "recognizer", 0, Duration::ZERO),
     ] {
         let reply = Reply::Recording(recognizer, Duration::from_secs(delay));
         let (provider, received) = fixture(reply, None, "en").await;
@@ -413,6 +417,13 @@ async fn joins_sessions_after_three_minutes_for_every_model() {
         assert_eq!(transcript.text, "First part. First part.", "{model}");
         assert_eq!(received.openings.load(Ordering::SeqCst), 2, "{model}");
         assert_eq!(received.terminations.load(Ordering::SeqCst), 2, "{model}");
+        let sessions = received.upload_times.lock().unwrap();
+        let tail = &sessions[1];
+        let elapsed = tail[tail.len() - 2] - tail[0];
+        assert!(
+            elapsed.abs_diff(tail_upload) < Duration::from_millis(350),
+            "{model} uploaded the last part in {elapsed:?}"
+        );
     }
 }
 
@@ -458,7 +469,7 @@ async fn refreshes_a_rejected_web_key_on_the_next_request_without_replaying_audi
         .await
         .unwrap();
     assert_eq!(received.key_fetches.load(Ordering::SeqCst), 2);
-    assert_eq!(received.upload_times.lock().unwrap().len(), 3);
+    assert_eq!(received.upload_times.lock().unwrap()[0].len(), 3);
     assert_eq!(transcript.text, "First part.");
 }
 
