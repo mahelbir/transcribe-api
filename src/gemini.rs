@@ -201,7 +201,9 @@ impl Gemini {
             endpoint: session.endpoint().to_owned(),
             web_url: format!("{}/app", session::ORIGIN),
             web_client: build_client(client_builder().http1_only())?,
-            speech_client: build_client(client_builder())?,
+            speech_client: build_client(
+                client_builder().pool_idle_timeout(Duration::from_secs(300)),
+            )?,
             session,
             web_key: Mutex::new(None),
         })
