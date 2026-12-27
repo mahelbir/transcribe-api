@@ -301,7 +301,6 @@ LICENSE
 /memory-bank/
 
 # ignore-files: project
-/.reference/
 **/*.cookie
 
 # ignore-files: guard
@@ -347,3 +346,6 @@ LICENSE
 **/.terraform/**
 
 # ignore-files: project
+
+# ignore-files: guard
+**/.reference

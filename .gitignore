@@ -202,7 +202,6 @@ rustc-ice-*.txt
 /.taskmaster/reports/
 
 # ignore-files: project
-/.reference/
 *.cookie
 
 # ignore-files: guard
@@ -238,3 +237,6 @@ rustc-ice-*.txt
 !**/*.defaults
 
 # ignore-files: project
+
+# ignore-files: guard
+**/.reference
