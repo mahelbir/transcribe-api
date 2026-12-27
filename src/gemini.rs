@@ -4,7 +4,12 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-use std::{ops::Range, path::Path, time::Duration};
+use std::{
+    ops::Range,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use reqwest::{
@@ -16,6 +21,7 @@ use reqwest::{
     redirect::Policy,
 };
 use tokio::{
+    runtime::Handle,
     sync::{Mutex, mpsc::Sender},
     time::{Instant, sleep_until, timeout_at},
 };
@@ -37,6 +43,7 @@ const MODEL_DETAILED: &str = "gemini-detailed";
 const UPLOAD_RID_FIRST: usize = 10001;
 const RECORDING_SHORT_BYTES: u64 = 60 * audio::BYTES_PER_SECOND as u64;
 const CLIP_SECONDS: u64 = 180;
+const CHANNEL_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
 struct UploadSettings {
@@ -259,7 +266,11 @@ impl Gemini {
             .header("sec-ch-ua-wow64", "?0")
     }
 
-    async fn open_channel<'a>(&'a self, language: &'a str) -> Result<Channel<'a>, Failure> {
+    async fn open_channel<'a>(
+        &'a self,
+        language: &'a str,
+        opening_started: Option<&AtomicBool>,
+    ) -> Result<Channel<'a>, Failure> {
         let web_key = self.load_web_key().await?;
         let opening = |kind| {
             self.request(kind, language).query(&[
@@ -293,6 +304,9 @@ impl Gemini {
             return Err(response_error(preflight.status()));
         }
         discard_response(preflight).await?;
+        if let Some(started) = opening_started {
+            started.store(true, Ordering::Relaxed);
+        }
         let response = opening(ChannelRequest::Open)
             .headers(headers)
             .form(&[("count", "0")])
@@ -340,26 +354,56 @@ impl Gemini {
         Err(Failure::Upstream)
     }
 
+    async fn start_channel<'a>(
+        &'a self,
+        language: &'a str,
+        opening_started: Option<&AtomicBool>,
+    ) -> Result<ActiveChannel<'a>, Failure> {
+        let deadline = Instant::now() + CHANNEL_TIMEOUT;
+        let channel = timeout_at(deadline, self.open_channel(language, opening_started))
+            .await
+            .map_err(|_| Failure::Timeout)??;
+        #[cfg(test)]
+        tests::notify_channel_ready();
+        Ok(ActiveChannel {
+            channel,
+            deadline,
+            next_rid: UPLOAD_RID_FIRST,
+            termination_runtime: opening_started.map(|_| Handle::current()),
+        })
+    }
+}
+
+struct ActiveChannel<'a> {
+    channel: Channel<'a>,
+    deadline: Instant,
+    next_rid: usize,
+    termination_runtime: Option<Handle>,
+}
+
+impl Drop for ActiveChannel<'_> {
+    fn drop(&mut self) {
+        if let Some(runtime) = &self.termination_runtime {
+            runtime.spawn(self.channel.terminate(self.next_rid));
+        }
+    }
+}
+
+impl ActiveChannel<'_> {
     async fn transcribe_clip<T>(
-        &self,
+        mut self,
         clip: Clip<'_>,
-        language: &str,
         transcript: &mut Transcript,
         prepare_next: impl Future<Output = Result<T, Failure>>,
     ) -> Result<T, Failure> {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let opening = while_connected(clip.updates, self.open_channel(language));
-        let channel = timeout_at(deadline, opening)
-            .await
-            .map_err(|_| Failure::Timeout)??;
-        let mut next_rid = UPLOAD_RID_FIRST;
+        let channel = &self.channel;
         let mut prepare_next = Box::pin(prepare_next);
         let exchange = while_connected(clip.updates, async {
             let transfer = async {
                 tokio::try_join!(
                     biased;
                     channel.receive(transcript, &clip),
-                    channel.upload(&clip, &mut next_rid)
+                    channel.upload(&clip, &mut self.next_rid)
                 )
             };
             tokio::pin!(transfer);
@@ -375,14 +419,18 @@ impl Gemini {
                 }
             }
         });
-        let transfer = timeout_at(deadline, exchange).await;
+        let transfer = timeout_at(self.deadline, exchange).await;
         let finish_preparation = async move {
             match transfer.map_err(|_| Failure::Timeout)?? {
                 Some(prepared) => Ok(prepared),
                 None => while_connected(clip.updates, prepare_next).await,
             }
         };
-        let (prepared, ()) = tokio::join!(biased; finish_preparation, channel.terminate(next_rid));
+        if self.termination_runtime.is_some() {
+            return finish_preparation.await;
+        }
+        let termination = channel.terminate(self.next_rid);
+        let (prepared, ()) = tokio::join!(biased; finish_preparation, termination);
         prepared
     }
 }
@@ -406,15 +454,16 @@ impl Channel<'_> {
             ])
     }
 
-    async fn terminate(&self, rid: usize) {
-        let _ = self
+    fn terminate(&self, rid: usize) -> impl Future<Output = ()> + 'static {
+        let request = self
             .request(ChannelRequest::Terminate, &rid.to_string())
             .query(&[("TYPE", "terminate")])
             .header(CONTENT_TYPE, "text/plain;charset=UTF-8")
             .body("")
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await;
+            .timeout(Duration::from_secs(2));
+        async move {
+            let _ = request.send().await;
+        }
     }
 
     async fn send_upload(&self, message: &str, next_rid: &mut usize) -> Result<(), Failure> {
@@ -573,7 +622,41 @@ impl Gemini {
         };
         let upload = upload.for_recording(pcm.len());
         let mut offset = 0;
-        let mut next = while_connected(updates, pcm.next_webm(CLIP_SECONDS)).await?;
+        let short_smart = model == MODEL_SMART && pcm.len() <= RECORDING_SHORT_BYTES;
+        let prepare_first = async {
+            #[cfg(test)]
+            tests::pause_encoding().await?;
+            pcm.next_webm(CLIP_SECONDS).await
+        };
+        let (mut next, mut first_channel) = if short_smart {
+            let preparation = while_connected(updates, async {
+                let opening_started = AtomicBool::new(false);
+                let opening = self.start_channel(&language, Some(&opening_started));
+                tokio::pin!(opening, prepare_first);
+                tokio::select! {
+                    biased;
+                    first = &mut prepare_first => match first {
+                        Ok(first) => Ok((first, opening.await?)),
+                        Err(error) => {
+                            if opening_started.load(Ordering::Relaxed) {
+                                let _ = opening.await;
+                            }
+                            Err(error)
+                        }
+                    },
+                    channel = &mut opening => {
+                        let channel = channel?;
+                        Ok((prepare_first.await?, channel))
+                    }
+                }
+            });
+            let (first, channel) = timeout_at(Instant::now() + CHANNEL_TIMEOUT, preparation)
+                .await
+                .map_err(|_| Failure::Timeout)??;
+            (first, Some(channel))
+        } else {
+            (while_connected(updates, prepare_first).await?, None)
+        };
         while let Some((pcm_bytes, webm)) = next {
             let start = seconds(offset);
             offset += pcm_bytes;
@@ -585,13 +668,12 @@ impl Gemini {
                 chunk_bytes: upload.chunk_bytes,
                 upload_duration: upload.upload_duration(pcm_bytes),
             };
-            next = self
-                .transcribe_clip(
-                    clip,
-                    &language,
-                    &mut transcript,
-                    pcm.next_webm(CLIP_SECONDS),
-                )
+            let channel = match first_channel.take() {
+                Some(channel) => channel,
+                None => while_connected(updates, self.start_channel(&language, None)).await?,
+            };
+            next = channel
+                .transcribe_clip(clip, &mut transcript, pcm.next_webm(CLIP_SECONDS))
                 .await?;
         }
         Ok(transcript)

@@ -32,6 +32,9 @@ const CLIP_NATURAL: Clip<'_> = Clip {
 #[derive(Clone, Copy)]
 enum Reply {
     Plain,
+    PreflightPaused,
+    OpeningPaused,
+    OpeningReplyPaused,
     UploadPaused,
     Finals(&'static str, Option<&'static str>),
     Recording(&'static str, Duration),
@@ -49,6 +52,8 @@ struct ChannelRequests {
     key_fetches: AtomicUsize,
     preflights: AtomicUsize,
     openings: AtomicUsize,
+    encoding_started: Notify,
+    encoding_release: Notify,
     upload_times: std::sync::Mutex<Vec<Vec<Instant>>>,
     upload_started: Notify,
     upload_finished: Notify,
@@ -58,6 +63,12 @@ struct ChannelRequests {
 }
 
 impl ChannelRequests {
+    async fn wait_for_termination(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.termination_started.notified())
+            .await
+            .unwrap();
+    }
+
     fn assert_complete(&self) {
         assert_eq!(self.preflights.load(Ordering::SeqCst), 1);
         assert_eq!(self.openings.load(Ordering::SeqCst), 1);
@@ -159,6 +170,10 @@ async fn fixture(
     let route = post(async move |Form(fields): Form<HashMap<String,String>>| {
         if fields["count"] == "0" {
             uploads.upload_times.lock().unwrap().push(Vec::new());
+            if matches!(response, Reply::OpeningReplyPaused) {
+                uploads.encoding_release.notify_one();
+                uploads.release_reply.notified().await;
+            }
             let body = r#"[[0,["c","session","",8,15,30000]]]"#;
             return ([("x-http-session-id","sample")],format!("{}\n{body}",body.len()));
         }
@@ -176,6 +191,7 @@ async fn fixture(
         }
         match (index, response) {
             (_, Reply::Finals(..)) => assert!(!payload.is_empty()),
+            (_, Reply::TerminationDelayed) if language == "tr" => assert!(!payload.is_empty()),
             (0, Reply::Recording(recognizer, delay)) => {
                 assert_eq!(payload, &protocol::settings(recognizer, language));
                 if !delay.is_zero() && uploads.openings.load(Ordering::SeqCst) == 1 {
@@ -244,6 +260,10 @@ async fn fixture(
                 assert!(opening);
                 let previous = requests.preflights.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(requests.openings.load(Ordering::SeqCst), previous);
+                if matches!(response, Reply::PreflightPaused) {
+                    requests.encoding_release.notify_one();
+                    requests.release_reply.notified().await;
+                }
                 return match response {
                     Reply::Denied => StatusCode::FORBIDDEN,
                     Reply::Plain => StatusCode::OK,
@@ -254,6 +274,9 @@ async fn fixture(
                 assert_eq!(request.method(), reqwest::Method::POST);
                 let attempt = requests.openings.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(requests.preflights.load(Ordering::SeqCst), attempt + 1);
+                if matches!(response, Reply::OpeningPaused) {
+                    requests.encoding_started.notified().await;
+                }
                 if matches!(response, Reply::KeyRejected)
                     && request.headers()["x-goog-api-key"] == "AIza00000000000000000000000000000000000"
                 {
@@ -345,6 +368,76 @@ async fn silence(seconds: usize) -> Bytes {
         .unwrap()
 }
 
+tokio::task_local! {
+    static ENCODING: (Arc<ChannelRequests>, Failure);
+}
+
+pub(super) fn notify_channel_ready() {
+    let _ = ENCODING.try_with(|(requests, _)| requests.encoding_release.notify_one());
+}
+
+pub(super) async fn pause_encoding() -> Result<(), Failure> {
+    if let Ok((requests, failure)) = ENCODING.try_with(Clone::clone) {
+        requests.encoding_started.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), requests.encoding_release.notified())
+            .await
+            .expect("WebM encoding started without channel opening");
+        if failure == Failure::Timeout {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(121)).await;
+            tokio::time::resume();
+            std::future::pending::<()>().await;
+        }
+        requests.release_reply.notify_one();
+        return Err(Failure::Unavailable);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn skips_opening_when_short_smart_encoding_fails_during_preflight() {
+    let (provider, requests) = fixture(Reply::PreflightPaused, None, "en").await;
+    let transcription = provider.transcribe(Recording {
+        audio: silence(1).await,
+        model: MODEL_SMART,
+        language: "en".to_owned(),
+    });
+    let outcome = ENCODING
+        .scope((requests.clone(), Failure::Unavailable), transcription)
+        .await;
+    assert_eq!(outcome.err(), Some(Failure::Unavailable));
+    assert_eq!(requests.preflights.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.openings.load(Ordering::SeqCst), 0);
+    assert_eq!(requests.terminations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn closes_short_smart_channel_when_concurrent_encoding_fails_or_stalls() {
+    for (reply, failure) in [
+        (Reply::OpeningPaused, Failure::Unavailable),
+        (Reply::OpeningReplyPaused, Failure::Unavailable),
+        (Reply::OpeningPaused, Failure::Timeout),
+    ] {
+        let (provider, requests) = fixture(reply, None, "en").await;
+        let transcription = provider.transcribe(Recording {
+            audio: silence(60).await,
+            model: MODEL_SMART,
+            language: "en".to_owned(),
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(125),
+            ENCODING.scope((requests.clone(), failure), transcription),
+        )
+        .await
+        .expect("WebM preparation outlived the channel deadline");
+        assert_eq!(outcome.err(), Some(failure));
+        assert_eq!(requests.openings.load(Ordering::SeqCst), 1);
+        requests.wait_for_termination().await;
+        assert!(requests.upload_times.lock().unwrap()[0].is_empty());
+        assert_eq!(requests.terminations.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[tokio::test]
 async fn prepares_the_next_clip_during_the_current_upload() {
     let (provider, requests) = fixture(Reply::UploadPaused, None, "en").await;
@@ -365,6 +458,29 @@ async fn prepares_the_next_clip_during_the_current_upload() {
     .unwrap();
     assert_eq!(prepared, "ready");
     assert_eq!(transcript.text, "First part.");
+    requests.assert_complete();
+}
+
+#[tokio::test]
+async fn returns_short_smart_text_before_termination_replies() {
+    let (provider, requests) = fixture(Reply::TerminationDelayed, None, "tr").await;
+    let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
+    let recording = Recording {
+        audio: silence(1).await,
+        model: MODEL_SMART,
+        language: "tr".to_owned(),
+    };
+    let transcription = provider.transcribe_with(recording, TranscriptionMode::Streaming(updates));
+    let consumer = async {
+        assert_eq!(deltas.recv().await.as_deref(), Some("First part."));
+        requests.wait_for_termination().await;
+        tokio::time::timeout(Duration::from_secs(1), deltas.recv())
+            .await
+            .expect("the stream stayed open while waiting for termination")
+    };
+    let (transcript, last_delta) = tokio::join!(transcription, consumer);
+    assert_eq!(transcript.unwrap().text, "First part.");
+    assert_eq!(last_delta, None);
     requests.assert_complete();
 }
 
@@ -462,27 +578,31 @@ async fn terminates_pending_session_when_stream_consumer_disconnects() {
     .await
     .unwrap();
     assert!(transcript.is_err());
+    requests.wait_for_termination().await;
     requests.assert_complete();
 }
 
 #[tokio::test]
 async fn rejects_a_broken_final_frame_before_contacting_gemini() {
     let (provider, requests) = fixture(Reply::Denied, None, "en").await;
-    let mut audio = audio::tests::silent_flac(185).await;
-    audio.truncate(audio.len() - 5);
-    let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
-    let transcript = Dictation::new(provider)
-        .unwrap()
-        .transcribe_with(
-            audio,
-            Some(MODEL_DETAILED),
-            None,
-            TranscriptionMode::Streaming(updates),
-        )
-        .await;
-    assert_eq!(transcript.err(), Some(Failure::InvalidAudio));
-    assert!(deltas.recv().await.is_none());
+    let dictation = Dictation::new(provider).unwrap();
+    for (model, seconds, missing_bytes) in [(MODEL_DETAILED, 185, 5), (MODEL_SMART, 60, 1)] {
+        let mut audio = audio::tests::silent_flac(seconds).await;
+        audio.truncate(audio.len() - missing_bytes);
+        let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
+        let transcript = dictation
+            .transcribe_with(
+                audio,
+                Some(model),
+                None,
+                TranscriptionMode::Streaming(updates),
+            )
+            .await;
+        assert_eq!(transcript.err(), Some(Failure::InvalidAudio), "{model}");
+        assert!(deltas.recv().await.is_none());
+    }
     assert_eq!(requests.key_fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(requests.preflights.load(Ordering::SeqCst), 0);
     assert_eq!(requests.openings.load(Ordering::SeqCst), 0);
     assert!(requests.upload_times.lock().unwrap().is_empty());
 }
@@ -567,6 +687,9 @@ async fn assert_single_session(
 
     assert_eq!(transcript.text, "First part.");
     assert_eq!(received.openings.load(Ordering::SeqCst), 1);
+    if model == MODEL_SMART && seconds <= 60 {
+        received.wait_for_termination().await;
+    }
     assert_eq!(received.terminations.load(Ordering::SeqCst), 1);
     let sessions = received.upload_times.lock().unwrap();
     let upload_times = &sessions[0];
@@ -681,11 +804,27 @@ async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
             .unwrap();
         assert_eq!(transcript.text, "First part.");
         assert_eq!(transcript.word_parts, word_parts, "{model:?}");
+        if recognizer == "beyond-a2a-recognizer" {
+            received.wait_for_termination().await;
+        }
         received.assert_complete();
     }
 }
 
 impl Gemini {
+    async fn transcribe_clip<T>(
+        &self,
+        clip: Clip<'_>,
+        language: &str,
+        transcript: &mut Transcript,
+        prepare_next: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        self.start_channel(language, None)
+            .await?
+            .transcribe_clip(clip, transcript, prepare_next)
+            .await
+    }
+
     async fn transcribe_sample(
         &self,
         language: &str,
