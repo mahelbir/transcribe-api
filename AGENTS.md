@@ -2,25 +2,33 @@
 
 ## Project structure
 
-`src/main.rs` wires providers and API formats together.
-Define routes in each API module and pass its router through `src/lib.rs`
-so the local access checks cover every format.
+Register providers and API formats independently in `src/main.rs`.
+Add a provider without editing existing API formats, and vice versa.
+Share one `Dictation` across formats for consistent providers and defaults.
+Keep these guidelines independent of which integrations are registered.
 
 - If `.reference/` exists, check it for material relevant to the task.
-- Implement `Provider` for each dictation backend. Share one `Dictation`
-  across API formats so they use the same providers and defaults.
-  Keep model selection and language precedence in `src/dictation.rs`.
-- Handle multipart fields, response formats, and HTTP errors in
-  `src/openai.rs` and `src/openai/`.
-- Keep session and protocol handling in `src/gemini.rs` and `src/gemini/`.
-  Use `src/audio.rs` for FFmpeg conversion and splitting.
+- Implement `Provider` for each backend. Keep its sessions, protocol and
+  model capabilities in the provider module.
+- Give each API format its own routes, request parsing, response encoding
+  and error mapping. Pass its router through `src/lib.rs` for shared
+  authentication and CORS.
+- Keep model selection and language precedence in `src/dictation.rs`.
+  Use its shared types for requests, results and errors. Providers must
+  stay format-independent. API formats must depend on capabilities, never
+  on specific providers or model IDs.
+- Use `src/audio.rs` for FFmpeg conversion and splitting.
 - The `Dockerfile` builds a minimal FFmpeg. When `src/audio.rs` needs another
   format, codec, or filter, enable it there too, because a full local FFmpeg
   hides the gap.
-- Read settings in `src/settings.rs`. Pass each one Docker needs through
-  `docker-compose.yaml`, because the container never sees `.env`.
-- Update `docs/apis/` for client-facing changes and `docs/providers/` for
-  provider behavior.
+- Read settings in `src/settings.rs`. Check shell overrides of `.env` in
+  `tests/compose.rs` when wiring settings through `docker-compose.yaml`.
+- In `docs/providers/`, document provider setup, capabilities and behavior.
+  Never include API format details, even in examples.
+- In `docs/apis/`, describe the client contract in terms of capabilities.
+  Name providers or models only as examples. Link to the provider guide
+  for specifics. The instructions must still work with another provider
+  that supports the same capability.
 
 ## Coding style
 
@@ -34,11 +42,12 @@ FFmpeg, so install the build `README.md` requires for a standalone setup.
 Place unit tests in the module's `tests.rs`.
 Name tests after observable behavior, such as `rejects_duplicate_provider_ids`.
 
-Cover HTTP behavior in `tests/api.rs` and provider selection in
-`tests/adapters.rs`. Run the latter with `cargo test --locked --test adapters`.
+Cover HTTP behavior in `tests/api.rs`. In `tests/adapters.rs`, verify
+that one format can use different providers and different formats can
+share a provider. Run `cargo test --locked --test adapters`.
 Add regression coverage for each fix.
 Use generated audio and allow loopback connections for local mock servers.
-For Gemini protocol changes, test the exchange in `src/gemini/tests.rs`.
+Test protocol exchanges in the provider module's `tests.rs`.
 Health checks and model listings run locally. Report a successful live
 transcription only when the provider returns the expected text.
 Keep real recordings, session cookies, and network captures out of Git and

@@ -11,6 +11,9 @@ If you haven’t set a [server API key](../../README.md#api-key), leave your app
 If you set a key, export `TRANSCRIBE_API_KEY` in your shell and add
 `-H "Authorization: Bearer $TRANSCRIBE_API_KEY"` to curl commands.
 
+This example uses `gemini-smart`. You can use any
+[model on your server](#models-and-languages).
+
 ```bash
 curl http://127.0.0.1:7718/openai/v1/audio/transcriptions \
   -F file=@recording.m4a \
@@ -52,7 +55,7 @@ An invalid language suffix on a known model returns HTTP 400.
 | --- | --- | --- |
 | Default | `file`, optional `model` | JSON or plain text |
 | Streaming | Add `stream=true` or `stream=1` | Server-sent events |
-| Segment timestamps | Set `model=gemini-detailed` and `response_format=verbose_json` | JSON with timed segments |
+| Segment timestamps | `model` and `response_format=verbose_json` | JSON with timed segments |
 
 ### Supported
 
@@ -64,28 +67,26 @@ Live microphone input isn't supported.
 
 Append each `transcript.text.delta` event's `delta` exactly as received.
 Each piece is final.
-[Gemini Smart](../providers/gemini.md#streaming-and-segment-times) may send
-the entire transcript in one piece.
+Some models send the entire transcript in one piece.
 On success, `transcript.text.done` contains the full transcript in `text`.
 
-For timestamps, select `gemini-detailed` explicitly.
-You can include a language suffix, as in `gemini-detailed-en-US`.
+For segment timestamps, explicitly select a model that supports them.
+For example, with [Gemini](../providers/gemini.md#streaming-and-segment-times),
+use `model=gemini-detailed` or `model=gemini-detailed-en-US`.
 With `response_format=verbose_json`, `timestamp_granularities[]=segment` is
 optional.
 The response includes `text`, total `duration` in seconds, `language` and
 `segments`.
-The server reports the language it sent to Gemini.
-It doesn't detect the language from the recording.
+The `language` field reports the language the server sent to the provider.
 
 Each segment includes a zero-based `id`, `text`, `start` and `end`.
 Both times are in seconds from the start of the recording, even across
 dictation sessions.
 The server returns HTTP 502 if segment times are missing or inconsistent.
 
-Strict SDK validation may reject these segments because Gemini doesn't supply
-`avg_logprob`, `compression_ratio`, `no_speech_prob`, `seek`, `temperature` or
-`tokens`.
-The server omits all six fields.
+Strict SDK validation may fail because the server omits `avg_logprob`,
+`compression_ratio`, `no_speech_prob`, `seek`, `temperature` and `tokens`
+from each segment.
 
 ### Ignored
 
@@ -100,7 +101,8 @@ Both keyword forms appear as `keywords`.
 The server returns HTTP 400 for these requests.
 
 - Streaming with `text` or `verbose_json`.
-- `verbose_json` with a missing, blank, unknown or non-Detailed model.
+- `verbose_json` with a missing, blank or unknown model ID, or a model that
+  lacks segment timestamps.
 - `timestamp_granularities[]` without `verbose_json`.
 - Word timestamps, speaker diarization, logprobs, subtitles (`srt` or `vtt`),
   unknown fields or unsupported response formats.
