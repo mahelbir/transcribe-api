@@ -1,27 +1,14 @@
 # OpenAI-compatible API
 
-Set your app's base URL to `http://127.0.0.1:7718/openai/v1`.
+Set your app’s base URL to `http://127.0.0.1:7718/openai/v1` or replace `127.0.0.1:7718` with your server’s address.
 `transcribe-api` sends recordings to your configured provider.
 You don't need an OpenAI account.
 
-If you set [`TRANSCRIBE_API_KEY`](../../README.md#configuration), enter the same
-key in your app without the `Bearer` prefix.
-Keep it separate from provider credentials.
-Without a server key, apps that omit `Origin` can leave the key blank or
-enter `local` if required.
+## API key
 
-## Desktop apps
+Set [`TRANSCRIBE_API_KEY`](../../README.md#configuration) in `.env`, restart the server, and enter the same key in your app’s **API Key** field.
 
-If your app sends `Origin: null`, set `TRANSCRIBE_API_KEY` in `.env` and
-restart the server.
-The server accepts this origin only for listing models and uploading audio.
-It blocks all other origins.
-
-| Error            | Possible cause                                                             |
-|------------------|----------------------------------------------------------------------------|
-| HTTP 403         | `Origin: null` with no key set on the server                               |
-| HTTP 401         | Missing or incorrect client key                                            |
-| Connection error | Failed `OPTIONS` preflight, which only requests permission to send the key |
+If no key is configured, leave the field blank or enter `local` if your app requires a value.
 
 ## Upload a recording
 

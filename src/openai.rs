@@ -3,7 +3,6 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
-    http::{Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -26,23 +25,6 @@ pub fn router() -> Router<Arc<Dictation>> {
         .route(TRANSCRIPTIONS_PATH, post(transcribe))
         .layer(DefaultBodyLimit::disable());
     Router::new().nest(BASE_PATH, routes)
-}
-
-pub(crate) fn desktop_method(path: &str) -> Option<Method> {
-    match path.strip_prefix(BASE_PATH)? {
-        MODELS_PATH => Some(Method::GET),
-        TRANSCRIPTIONS_PATH => Some(Method::POST),
-        _ => None,
-    }
-}
-
-pub(crate) fn api_key_required() -> Response {
-    Failure::new(
-        StatusCode::FORBIDDEN,
-        "api_key_required",
-        "Origin: null requires an API key. Set TRANSCRIBE_API_KEY in .env, restart the server, and enter the same key in your app's API Key field.",
-    )
-    .into_response()
 }
 
 async fn list_models(State(dictation): State<Arc<Dictation>>) -> Json<Value> {

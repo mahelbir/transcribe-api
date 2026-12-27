@@ -13,7 +13,7 @@ use transcribe_api::{
 };
 
 const TRANSCRIBE_API_KEY: &str = "test-only-secret";
-const DESKTOP_ENDPOINTS: [(Method, &str); 2] = [
+const OPENAI_ENDPOINTS: [(Method, &str); 2] = [
     (Method::GET, "/openai/v1/models"),
     (Method::POST, "/openai/v1/audio/transcriptions"),
 ];
@@ -28,167 +28,99 @@ async fn upload(form: multipart::Form) -> reqwest::Response {
 }
 
 #[tokio::test]
-async fn blocks_browser_origins_and_nonlocal_hosts() {
-    let endpoint = format!("{}/openai/v1/audio/transcriptions", serve().await);
-    for (header, entry) in [
-        ("origin", "https://example.org"),
-        ("origin", "null"),
-        ("host", "example.org"),
-    ] {
-        let response = Client::new()
-            .post(&endpoint)
-            .header(header, entry)
+async fn lists_models_for_domain_names_and_ip_addresses() {
+    let endpoint = format!("{}/openai/v1/models", serve().await);
+    let client = Client::new();
+    for host in ["api.example.org", "192.0.2.1:7718"] {
+        let response = client
+            .get(&endpoint)
+            .header("host", host)
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 403);
+        assert_eq!(response.status(), 200, "{host}");
     }
 }
 
 #[tokio::test]
-async fn explains_why_null_origin_requires_a_configured_api_key() {
-    let base = serve().await;
-    let response = Client::new()
-        .post(format!("{base}/openai/v1/audio/transcriptions"))
-        .header("origin", "null")
-        .send()
-        .await
-        .unwrap();
-    assert_forbidden(&response);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "api_key_required");
-    let message = body["error"]["message"].as_str().unwrap();
-    assert!(message.contains("TRANSCRIBE_API_KEY"));
-    assert!(message.contains("API Key"));
-}
-
-fn assert_forbidden(response: &reqwest::Response) {
-    assert_eq!(response.status(), 403);
-    assert!(
-        !response
-            .headers()
-            .contains_key("access-control-allow-origin")
-    );
-}
-
-#[tokio::test]
-async fn accepts_null_origin_only_for_authenticated_openai_requests() {
-    let base = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
+async fn accepts_web_and_desktop_uploads_without_a_configured_key() {
+    let base = serve_with_provider(UploadProvider, None).await;
     let client = Client::new();
-    for (method, path) in DESKTOP_ENDPOINTS {
-        let request = || client.request(method.clone(), format!("{base}{path}"));
-        let desktop = || request().header("origin", "null");
-        for unauthorized in [desktop(), desktop().bearer_auth("incorrect")] {
-            assert_eq!(unauthorized.send().await.unwrap().status(), 401);
-        }
-        for forbidden in [
-            request().header("origin", "https://example.org"),
-            desktop().header("host", "example.org"),
-            desktop().header("origin", "https://example.org"),
-            client
-                .head(format!("{base}{path}"))
-                .header("origin", "null"),
-        ] {
-            let response = forbidden
-                .bearer_auth(TRANSCRIBE_API_KEY)
-                .send()
-                .await
-                .unwrap();
-            assert_forbidden(&response);
-        }
-        let mut authorized = desktop().bearer_auth(TRANSCRIBE_API_KEY);
-        if method == Method::POST {
-            authorized =
-                authorized.multipart(multipart::Form::new().text("model", "gemini-natural"));
-        }
-        let response = authorized.send().await.unwrap();
-        assert_eq!(response.headers()["access-control-allow-origin"], "null");
-        assert_eq!(response.headers()["vary"], "Origin");
-        let body: Value = response.json().await.unwrap();
-        if method == Method::POST {
-            assert_eq!(body["error"]["param"], "file");
-        } else {
-            assert_eq!(body["object"], "list");
-        }
+    for origin in ["https://example.org", "null"] {
+        let response = client
+            .post(format!("{base}/openai/v1/audio/transcriptions"))
+            .header("host", "api.example.org")
+            .header("origin", origin)
+            .multipart(multipart::Form::new().text("file", "sample"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{origin}");
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        assert_eq!(response.json::<Value>().await.unwrap()["text"], "6");
     }
 }
 
 #[tokio::test]
-async fn limits_null_origin_preflights_to_authenticated_openai_methods() {
+async fn allows_browser_preflights_without_sending_the_api_key() {
     let base = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
     let client = Client::new();
-    let preflight = |base: &str, path: &str, method: &str, names: &str| {
-        client
+    for (method, path) in OPENAI_ENDPOINTS {
+        let response = client
             .request(Method::OPTIONS, format!("{base}{path}"))
-            .header("origin", "null")
-            .header("access-control-request-method", method)
-            .header("access-control-request-headers", names)
-    };
-    for (method, path) in DESKTOP_ENDPOINTS {
-        let response = preflight(&base, path, method.as_str(), "authorization")
+            .header("origin", "https://example.org")
+            .header("access-control-request-method", method.as_str())
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 204);
+        assert!(response.status().is_success());
         let headers = response.headers();
-        assert_eq!(headers["access-control-allow-origin"], "null");
-        assert_eq!(headers["access-control-allow-methods"], method.as_str());
-        assert_eq!(
-            headers["access-control-allow-headers"],
-            "authorization, content-type"
-        );
+        assert_eq!(headers["access-control-allow-origin"], "*");
+        for (header, expected) in [
+            ("access-control-allow-methods", method.as_str()),
+            ("access-control-allow-headers", "authorization"),
+            ("access-control-allow-headers", "content-type"),
+        ] {
+            let allowed = headers[header].to_str().unwrap();
+            assert!(allowed.split(',').any(|entry| entry.trim() == expected));
+        }
         assert!(!headers.contains_key("access-control-allow-credentials"));
     }
-    let path = "/openai/v1/audio/transcriptions";
-    let response = preflight(&base, path, "POST", "Content-Type, Authorization")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 204);
-    for forbidden in [
-        preflight(&serve().await, path, "POST", "authorization"),
-        preflight(&base, path, "GET", "authorization"),
-        preflight(&base, path, "POST", "authorization, x-extra"),
-        preflight(&base, path, "POST", "content-type"),
-        preflight(&base, path, "POST", "authorization").header("host", "example.org"),
-        preflight(&base, "/", "GET", "authorization"),
-    ] {
-        let response = forbidden.send().await.unwrap();
-        assert_forbidden(&response);
-    }
 }
 
 #[tokio::test]
-async fn keeps_health_local_and_keyless_when_api_authentication_is_enabled() {
+async fn keeps_health_keyless_when_api_authentication_is_enabled() {
     let health = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
     let client = Client::new();
-    let response = client.get(&health).send().await.unwrap();
+    let response = client
+        .get(&health)
+        .header("host", "api.example.org")
+        .header("origin", "https://example.org")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({"status": "ok"})
     );
     assert_eq!(client.head(&health).send().await.unwrap().status(), 200);
-    for request in [
-        client.get(&health).header("origin", "null"),
-        client.get(&health).header("origin", "https://example.org"),
-        client.get(&health).header("host", "example.org"),
-    ] {
-        assert_forbidden(&request.send().await.unwrap());
-    }
 }
 
 #[tokio::test]
 async fn requires_the_configured_api_key_for_models_and_transcriptions() {
-    let base = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
+    let base = serve_with_provider(UploadProvider, Some(TRANSCRIBE_API_KEY)).await;
     let client = Client::new();
-    for (method, path, expected) in [
-        (Method::GET, "/openai/v1/models", 200),
-        (Method::POST, "/openai/v1/audio/transcriptions", 400),
-    ] {
+    for (method, path) in OPENAI_ENDPOINTS {
         let request = || client.request(method.clone(), format!("{base}{path}"));
         for unauthorized in [
             request(),
+            request().header("origin", "https://example.org"),
+            request().header("origin", "null"),
             request().bearer_auth("incorrect"),
             request().header("authorization", TRANSCRIBE_API_KEY),
             request()
@@ -202,12 +134,15 @@ async fn requires_the_configured_api_key_for_models_and_transcriptions() {
             assert!(message.contains("TRANSCRIBE_API_KEY"));
             assert!(!message.contains(TRANSCRIBE_API_KEY));
         }
-        let response = request()
+        let mut authorized = request()
             .bearer_auth(TRANSCRIBE_API_KEY)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected, "{path}");
+            .header("origin", "https://example.org");
+        if method == Method::POST {
+            authorized = authorized.multipart(multipart::Form::new().text("file", "sample"));
+        }
+        let response = authorized.send().await.unwrap();
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        assert_eq!(response.status(), 200, "{path}");
     }
 }
 

@@ -235,21 +235,22 @@ async fn serve_app(app: Router) -> String {
 }
 
 #[tokio::test]
-async fn authenticates_all_formats_but_limits_null_origin_to_openai() {
+async fn authenticates_desktop_requests_across_api_formats() {
     let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
     let api_key = "test-only-key";
     let base = serve_app(router_with_api_key(dictation, api_formats(), Some(api_key))).await;
     let client = Client::new();
     let demo = || client.post(format!("{base}/demo/v1/audio/transcriptions"));
     assert_eq!(demo().send().await.unwrap().status(), 401);
-    let forbidden = demo()
+    let response = demo()
         .bearer_auth(api_key)
         .header("origin", "null")
         .body("sample")
         .send()
         .await
         .unwrap();
-    assert_eq!(forbidden.status(), 403);
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
     let response = client
         .post(format!("{base}/openai/v1/audio/transcriptions"))
         .bearer_auth(api_key)
@@ -259,7 +260,7 @@ async fn authenticates_all_formats_but_limits_null_origin_to_openai() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["access-control-allow-origin"], "null");
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({"text":"Tomorrow."})
@@ -356,22 +357,23 @@ async fn maps_provider_limits_and_only_advertises_available_models() {
 }
 
 #[tokio::test]
-async fn guards_every_api_format_and_the_health_check() {
+async fn accepts_browser_origins_on_every_api_format_and_the_health_check() {
     let base = serve().await;
     let client = Client::new();
-    for (header, entry) in [("origin", "https://example.org"), ("host", "example.org")] {
-        for request in [
-            client.get(&base),
-            client.get(format!("{base}/openai/v1/models")),
-            client
-                .post(format!("{base}/demo/v1/audio/transcriptions"))
-                .body("sample"),
-        ] {
-            assert_eq!(
-                request.header(header, entry).send().await.unwrap().status(),
-                403
-            );
-        }
+    for request in [
+        client.get(&base),
+        client.get(format!("{base}/openai/v1/models")),
+        client
+            .post(format!("{base}/demo/v1/audio/transcriptions"))
+            .body("sample"),
+    ] {
+        let response = request
+            .header("origin", "https://example.org")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
     }
 }
 

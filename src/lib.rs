@@ -6,7 +6,7 @@ pub mod openai;
 use axum::{
     Json, Router,
     extract::{Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, uri::Authority},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -15,20 +15,19 @@ use dictation::Dictation;
 use serde_json::json;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
+use tower_http::cors::{Any, CorsLayer};
 
 pub const HEALTH_PATH: &str = "/";
 
-fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
-    let mut entries = headers.get_all(name).iter();
-    match (entries.next(), entries.next()) {
-        (Some(entry), None) => entry.to_str().ok(),
-        _ => None,
-    }
-}
-
 fn has_api_key(headers: &HeaderMap, transcribe_api_key: &str) -> bool {
-    let Some((scheme, token)) =
-        single_header(headers, header::AUTHORIZATION).and_then(|auth| auth.split_once(' '))
+    let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(authorization), None) = (credentials.next(), credentials.next()) else {
+        return false;
+    };
+    let Some((scheme, token)) = authorization
+        .to_str()
+        .ok()
+        .and_then(|auth| auth.split_once(' '))
     else {
         return false;
     };
@@ -36,75 +35,16 @@ fn has_api_key(headers: &HeaderMap, transcribe_api_key: &str) -> bool {
         && bool::from(token.as_bytes().ct_eq(transcribe_api_key.as_bytes()))
 }
 
-fn desktop_preflight(headers: &HeaderMap, method: &Method) -> Result<Response, StatusCode> {
-    if single_header(headers, header::ACCESS_CONTROL_REQUEST_METHOD) != Some(method.as_str()) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let names = single_header(headers, header::ACCESS_CONTROL_REQUEST_HEADERS)
-        .ok_or(StatusCode::FORBIDDEN)?;
-    let mut authorization = false;
-    for name in names.split(',').map(str::trim) {
-        if name.eq_ignore_ascii_case("authorization") {
-            authorization = true;
-        } else if !name.eq_ignore_ascii_case("content-type") {
-            return Err(StatusCode::FORBIDDEN);
-        }
-    }
-    if !authorization {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok((
-        StatusCode::NO_CONTENT,
-        [
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "null"),
-            (header::ACCESS_CONTROL_ALLOW_METHODS, method.as_str()),
-            (
-                header::ACCESS_CONTROL_ALLOW_HEADERS,
-                "authorization, content-type",
-            ),
-            (
-                header::VARY,
-                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
-            ),
-        ],
-    )
-        .into_response())
-}
-
-async fn local_only(
+async fn check_api_key(
     State(transcribe_api_key): State<Option<Arc<str>>>,
     request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
-    let headers = request.headers();
-    let host = single_header(headers, header::HOST).and_then(|host| host.parse::<Authority>().ok());
-    if !matches!(
-        host.as_ref().map(Authority::host),
-        Some("127.0.0.1" | "localhost")
-    ) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let has_origin = headers.contains_key(header::ORIGIN);
-    if has_origin {
-        if single_header(headers, header::ORIGIN) != Some("null") {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let method = openai::desktop_method(request.uri().path()).ok_or(StatusCode::FORBIDDEN)?;
-        if transcribe_api_key.is_none() {
-            return Ok(openai::api_key_required());
-        }
-        if request.method() == Method::OPTIONS {
-            return desktop_preflight(headers, &method);
-        }
-        if request.method() != method {
-            return Err(StatusCode::FORBIDDEN);
-        }
-    }
-    let mut response = if let Some(api_key) = transcribe_api_key
+) -> Response {
+    if let Some(api_key) = transcribe_api_key
         && request.uri().path() != HEALTH_PATH
-        && !has_api_key(headers, &api_key)
+        && !has_api_key(request.headers(), &api_key)
     {
-        (
+        return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
             Json(json!({"error": {
@@ -113,19 +53,9 @@ async fn local_only(
                 "code": "invalid_api_key"
             }})),
         )
-            .into_response()
-    } else {
-        next.run(request).await
-    };
-    if has_origin {
-        let headers = response.headers_mut();
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("null"),
-        );
-        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+            .into_response();
     }
-    Ok(response)
+    next.run(request).await
 }
 
 pub fn router(dictation: Arc<Dictation>, apis: Router<Arc<Dictation>>) -> Router {
@@ -143,7 +73,13 @@ pub fn router_with_api_key(
     apis.route(HEALTH_PATH, get(async || Json(json!({"status": "ok"}))))
         .layer(middleware::from_fn_with_state(
             transcribe_api_key,
-            local_only,
+            check_api_key,
         ))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([Method::GET, Method::HEAD, Method::POST])
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
+        )
         .with_state(dictation)
 }
