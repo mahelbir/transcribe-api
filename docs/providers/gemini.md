@@ -18,6 +18,17 @@ You don't need a Gemini API key, Google account or
 If you say “Monday, sorry, Tuesday”, `gemini-smart` may keep only “Tuesday”.
 Choose `gemini-natural` to keep the correction itself.
 
+## Streaming and segment times
+
+All three models stream text as Gemini finalizes it.
+Natural and Detailed can send several updates during a session.
+Smart may keep revising the text until the session ends, so you may receive
+the entire transcript in one update.
+
+Only `gemini-detailed` provides segment timestamps.
+Each segment can include silence around the speech.
+Gemini doesn't provide timestamps for individual words.
+
 ## Recordings
 
 Upload WAV, WebM, M4A, MP4, MP3, FLAC, AAC or Ogg audio.

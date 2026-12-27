@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use base64::prelude::*;
 use prost::{
     Message,
@@ -7,8 +9,8 @@ use prost::{
 use serde_json::Value;
 
 use crate::{
-    audio::SAMPLE_RATE,
-    dictation::{DictationError as Failure, Transcript},
+    audio::{OPUS_FRAME_DURATION, SAMPLE_RATE},
+    dictation::{DictationError as Failure, Transcript, TranscriptSegment},
 };
 
 #[cfg(test)]
@@ -72,6 +74,10 @@ struct Utterance {
 
 #[derive(Message)]
 struct Segment {
+    #[prost(uint64, optional, tag = "1")]
+    start_micros: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    end_micros: Option<u64>,
     #[prost(message, repeated, tag = "3")]
     spans: Vec<Span>,
 }
@@ -84,7 +90,11 @@ struct Span {
     word_parts: String,
 }
 
-pub fn append_reply(transcript: &mut Transcript, payload: &str) -> Result<(), Failure> {
+pub fn append_reply(
+    transcript: &mut Transcript,
+    payload: &str,
+    clip: &std::ops::Range<f64>,
+) -> Result<(), Failure> {
     let message = BASE64_STANDARD
         .decode(payload)
         .map_err(|_| Failure::Upstream)?;
@@ -92,17 +102,44 @@ pub fn append_reply(transcript: &mut Transcript, payload: &str) -> Result<(), Fa
     if reply.state >= 2 {
         return Err(Failure::Upstream);
     }
-    let spans = reply
+    let segments = reply
         .events
         .into_iter()
         .flat_map(|event| event.utterances)
-        .flat_map(|utterance| utterance.segments)
-        .flat_map(|segment| segment.spans);
+        .flat_map(|utterance| utterance.segments);
     let mut phrase = String::new();
-    for span in spans {
-        phrase.push_str(&span.text);
-        if let Some(word_parts) = &mut transcript.word_parts {
-            word_parts.extend(span.word_parts.split_whitespace().map(str::to_owned));
+    for segment in segments {
+        let offset = phrase.len();
+        for span in segment.spans {
+            phrase.push_str(&span.text);
+            if let Some(word_parts) = &mut transcript.word_parts {
+                word_parts.extend(span.word_parts.split_whitespace().map(str::to_owned));
+            }
+        }
+        let text = phrase[offset..].trim();
+        if let Some(timing) = &mut transcript.timing
+            && !text.is_empty()
+        {
+            let clip_start = Duration::from_secs_f64(clip.start);
+            let clip_end = Duration::from_secs_f64(clip.end);
+            let start =
+                clip_start + Duration::from_micros(segment.start_micros.ok_or(Failure::Upstream)?);
+            let end =
+                clip_start + Duration::from_micros(segment.end_micros.ok_or(Failure::Upstream)?);
+            if start >= end.min(clip_end)
+                || end > clip_end + OPUS_FRAME_DURATION
+                || timing
+                    .segments
+                    .last()
+                    .is_some_and(|last| start < Duration::from_secs_f64(last.end))
+            {
+                return Err(Failure::Upstream);
+            }
+            timing.segments.push(TranscriptSegment {
+                start: start.as_secs_f64(),
+                end: end.as_secs_f64().min(clip.end),
+                text: text.to_owned(),
+            });
         }
     }
     let phrase = phrase.trim();

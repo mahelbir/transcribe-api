@@ -4,7 +4,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-use std::{path::Path, time::Duration};
+use std::{ops::Range, path::Path, time::Duration};
 
 use bytes::Bytes;
 use reqwest::{
@@ -16,13 +16,16 @@ use reqwest::{
     redirect::Policy,
 };
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, mpsc::Sender},
     time::{Instant, sleep_until, timeout_at},
 };
 
 use crate::{
     audio,
-    dictation::{DictationError as Failure, Provider, Recording, Transcript},
+    dictation::{
+        DictationError as Failure, Provider, Recording, Transcript, TranscriptTiming,
+        TranscriptionMode, while_connected,
+    },
 };
 use protocol::Frames;
 use session::Session;
@@ -78,6 +81,8 @@ impl UploadSettings {
 }
 
 struct Clip<'a> {
+    seconds: Range<f64>,
+    updates: Option<&'a Sender<String>>,
     recognizer: &'a str,
     webm: &'a [u8],
     chunk_bytes: usize,
@@ -342,18 +347,19 @@ impl Gemini {
         transcript: &mut Transcript,
     ) -> Result<(), Failure> {
         let deadline = Instant::now() + Duration::from_secs(120);
-        let channel = timeout_at(deadline, self.open_channel(language))
+        let opening = while_connected(clip.updates, self.open_channel(language));
+        let channel = timeout_at(deadline, opening)
             .await
             .map_err(|_| Failure::Timeout)??;
         let mut next_rid = UPLOAD_RID_FIRST;
-        let transfer = timeout_at(deadline, async {
+        let exchange = while_connected(clip.updates, async {
             tokio::try_join!(
                 biased;
-                channel.receive(transcript),
-                channel.upload(clip, &mut next_rid)
+                channel.receive(transcript, &clip),
+                channel.upload(&clip, &mut next_rid)
             )
-        })
-        .await;
+        });
+        let transfer = timeout_at(deadline, exchange).await;
         channel.terminate(next_rid).await;
         transfer.map_err(|_| Failure::Timeout)??;
         Ok(())
@@ -407,7 +413,7 @@ impl Channel<'_> {
         discard_response(response).await
     }
 
-    async fn upload(&self, clip: Clip<'_>, next_rid: &mut usize) -> Result<(), Failure> {
+    async fn upload(&self, clip: &Clip<'_>, next_rid: &mut usize) -> Result<(), Failure> {
         let config = protocol::settings(clip.recognizer, self.language);
         let upload_start = Instant::now();
         self.send_upload(&config, next_rid).await?;
@@ -424,7 +430,7 @@ impl Channel<'_> {
         self.send_upload(protocol::FINISH, next_rid).await
     }
 
-    async fn receive(&self, transcript: &mut Transcript) -> Result<(), Failure> {
+    async fn receive(&self, transcript: &mut Transcript, clip: &Clip<'_>) -> Result<(), Failure> {
         let mut ack = 0;
         let mut bytes_left = RESPONSE_LIMIT;
         loop {
@@ -451,7 +457,18 @@ impl Channel<'_> {
                         match entry[1][0].as_str().ok_or(Failure::Upstream)? {
                             "noop" => (),
                             "close" => return Ok(()),
-                            payload => protocol::append_reply(transcript, payload)?,
+                            payload => {
+                                let previous_len = transcript.text.len();
+                                protocol::append_reply(transcript, payload, &clip.seconds)?;
+                                if let Some(updates) = clip.updates
+                                    && transcript.text.len() > previous_len
+                                {
+                                    updates
+                                        .send(transcript.text[previous_len..].to_owned())
+                                        .await
+                                        .map_err(|_| Failure::Unavailable)?;
+                                }
+                            }
                         }
                     }
                 }
@@ -469,22 +486,48 @@ impl Provider for Gemini {
     const MODELS_ADDITIONAL: &'static [&'static str] = &[MODEL_NATURAL, MODEL_DETAILED];
 
     async fn transcribe(&self, recording: Recording) -> Result<Transcript, Failure> {
+        self.transcribe_with(recording, TranscriptionMode::Standard)
+            .await
+    }
+
+    async fn transcribe_with(
+        &self,
+        recording: Recording,
+        mode: TranscriptionMode,
+    ) -> Result<Transcript, Failure> {
+        let updates = match &mode {
+            TranscriptionMode::Standard => None,
+            TranscriptionMode::Streaming(updates) => Some(updates),
+            TranscriptionMode::Segments if recording.model == MODEL_DETAILED => None,
+            TranscriptionMode::Segments => return Err(Failure::UnsupportedMode),
+        };
         let (recognizer, word_parts, upload) = match recording.model {
             MODEL_SMART => ("beyond-a2a-recognizer", None, UploadSettings::SMART),
             MODEL_NATURAL => ("intelligent-dictation", None, UploadSettings::NATURAL),
             MODEL_DETAILED => ("recognizer", Some(Vec::new()), UploadSettings::DETAILED),
             _ => return Err(Failure::UnsupportedModel),
         };
-        let pcm = audio::decode_audio(recording.audio).await?;
+        let pcm = while_connected(updates, audio::decode_audio(recording.audio)).await?;
+        let seconds = |bytes: usize| bytes as f64 / audio::BYTES_PER_SECOND as f64;
         let mut transcript = Transcript {
-            word_parts,
+            word_parts: word_parts.filter(|_| matches!(mode, TranscriptionMode::Standard)),
+            timing: matches!(mode, TranscriptionMode::Segments).then(|| TranscriptTiming {
+                duration: seconds(pcm.len()),
+                language: recording.language.clone(),
+                segments: Vec::new(),
+            }),
             ..Transcript::default()
         };
         let upload = upload.for_recording(pcm.len());
+        let mut offset = 0;
         for part in audio::split_pcm(pcm, CLIP_SECONDS) {
+            let start = seconds(offset);
+            offset += part.len();
             let upload_duration = upload.upload_duration(part.len());
-            let webm = audio::encode_webm(part).await?;
+            let webm = while_connected(updates, audio::encode_webm(part)).await?;
             let clip = Clip {
+                seconds: start..seconds(offset),
+                updates,
                 recognizer,
                 webm: &webm,
                 chunk_bytes: upload.chunk_bytes,

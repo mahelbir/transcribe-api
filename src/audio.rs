@@ -1,6 +1,7 @@
 use std::{
     io::{self, Seek, Write},
     process::Stdio,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -12,6 +13,7 @@ use crate::dictation::DictationError as Failure;
 mod tests;
 
 pub const SAMPLE_RATE: u32 = 16_000;
+pub(crate) const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
 pub const BYTES_PER_SECOND: usize = SAMPLE_RATE as usize * 2;
 const CONFIG_ERROR: Failure = Failure::Unavailable;
 
@@ -123,7 +125,7 @@ pub async fn encode_webm(pcm: Bytes) -> Result<Bytes, Failure> {
             "-application",
             "voip",
             "-frame_duration",
-            "20",
+            &OPUS_FRAME_DURATION.as_millis().to_string(),
             "-f",
             "webm",
         ],

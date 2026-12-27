@@ -2,7 +2,7 @@ use super::*;
 use crate::dictation::Dictation;
 use axum::{
     Router,
-    extract::{Form, Request},
+    extract::{Form, Query, Request},
     http::header::{ACCEPT_ENCODING, ACCEPT_LANGUAGE, COOKIE, USER_AGENT},
     middleware::{self, Next},
     response::IntoResponse,
@@ -21,6 +21,8 @@ use tokio::{net::TcpListener, sync::Notify};
 
 const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
 const CLIP_NATURAL: Clip<'_> = Clip {
+    seconds: 0.0..1.0,
+    updates: None,
     recognizer: RECOGNIZER_NATURAL,
     webm: b"audio",
     chunk_bytes: UploadSettings::SHORT.chunk_bytes,
@@ -30,6 +32,7 @@ const CLIP_NATURAL: Clip<'_> = Clip {
 #[derive(Clone, Copy)]
 enum Reply {
     Plain,
+    Finals(&'static str, Option<&'static str>),
     Recording(&'static str, Duration),
     Gzip,
     Gap,
@@ -47,6 +50,7 @@ struct ChannelRequests {
     openings: AtomicUsize,
     upload_times: std::sync::Mutex<Vec<Vec<Instant>>>,
     upload_finished: Notify,
+    release_reply: Notify,
     terminations: AtomicUsize,
 }
 
@@ -164,6 +168,7 @@ async fn fixture(
         assert_eq!(fields["ofs"],index.to_string());
         let payload = &fields["req0___data__"];
         match (index, response) {
+            (_, Reply::Finals(..)) => assert!(!payload.is_empty()),
             (0, Reply::Recording(recognizer, delay)) => {
                 assert_eq!(payload, &protocol::settings(recognizer, language));
                 if !delay.is_zero() && uploads.openings.load(Ordering::SeqCst) == 1 {
@@ -183,7 +188,17 @@ async fn fixture(
             uploads.upload_finished.notify_one();
         }
         ([("content-type","text/plain")],"7\n[1,2,3]".to_owned())
-    }).get(async move || {
+    }).get(async move |Query(query): Query<HashMap<String, String>>| {
+        if let Reply::Finals(first, second) = response {
+            let reply = if query["AID"] == "0" {
+                replies.upload_finished.notified().await;
+                first
+            } else {
+                replies.release_reply.notified().await;
+                second.unwrap()
+            };
+            return ([("content-encoding","identity")], format!("{}\n{reply}", reply.len()).into_bytes());
+        }
         replies.upload_finished.notified().await;
         let reply = r#"[[1,["noop"]],[2,["yo/kBCUKIxohGh8KC0ZpcnN0IHBhcnQuYhDiloFmaXJzdCDiloFwYXJ0"]],[3,["close"]]]"#;
         let reply = if matches!(response, Reply::Gap) { r#"[[1,["noop"]],[3,["close"]]]"# } else { reply };
@@ -309,6 +324,135 @@ async fn offers_http2_only_for_speech_requests() {
     }
 }
 
+const FINALS_DELAYED: Reply = Reply::Finals(
+    r#"[[1,["yo/kBAwKCioIGgYKBETDvG4="]],[2,["yo/kBAoKCBoGGgQKAiAg"]],[3,["yo/kBBQKEhoQCAAQsK4VGggKBkJ1Z8O8bg=="]]]"#,
+    Some(
+        r#"[[3,["yo/kBBQKEhoQCAAQsK4VGggKBkJ1Z8O8bg=="]],[4,["yo/kBBcKFRoTCNC7GxCg9zYaCQoHZ8O8emVsLg=="]],[5,["close"]]]"#,
+    ),
+);
+
+async fn silence(seconds: usize) -> Bytes {
+    audio::encode_webm(Bytes::from(vec![0; seconds * audio::BYTES_PER_SECOND]))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn streams_only_new_finals_before_the_next_reply_across_sessions() {
+    let (provider, requests) = fixture(FINALS_DELAYED, None, "tr").await;
+    let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
+    let dictation = Dictation::new(provider).unwrap();
+    let transcription = dictation.transcribe_with(
+        silence(181).await,
+        Some("gemini-detailed-tr"),
+        None,
+        TranscriptionMode::Streaming(updates),
+    );
+    let consumer = async {
+        let mut text = String::new();
+        for first in ["Bugün", " Bugün"] {
+            let delta = deltas.recv().await.unwrap();
+            assert_eq!(delta, first);
+            text.push_str(&delta);
+            requests.release_reply.notify_one();
+            let delta = deltas.recv().await.unwrap();
+            assert_eq!(delta, " güzel.");
+            text.push_str(&delta);
+        }
+        assert!(deltas.recv().await.is_none());
+        text
+    };
+    let (transcript, text) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(transcription, consumer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(transcript.unwrap().text, text);
+    assert_eq!(requests.terminations.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn terminates_pending_session_when_stream_consumer_disconnects() {
+    let (provider, requests) = fixture(FINALS_DELAYED, None, "en").await;
+    let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
+    let dictation = Dictation::new(provider).unwrap();
+    let transcription = dictation.transcribe_with(
+        silence(1).await,
+        None,
+        None,
+        TranscriptionMode::Streaming(updates),
+    );
+    let disconnect = async move {
+        assert_eq!(deltas.recv().await.as_deref(), Some("Bugün"));
+        drop(deltas);
+    };
+    let (transcript, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(transcription, disconnect)
+    })
+    .await
+    .unwrap();
+    assert!(transcript.is_err());
+    requests.assert_complete();
+}
+
+#[tokio::test]
+async fn rejects_segment_requests_without_detailed_before_decoding_audio() {
+    let (provider, requests) = fixture(Reply::Denied, None, "en").await;
+    let dictation = Dictation::new(provider).unwrap();
+    for model in [
+        None,
+        Some("unknown"),
+        Some(MODEL_SMART),
+        Some(MODEL_NATURAL),
+    ] {
+        let transcript = dictation
+            .transcribe_with(
+                Bytes::from_static(b"invalid"),
+                model,
+                None,
+                TranscriptionMode::Segments,
+            )
+            .await;
+        assert_eq!(transcript.err(), Some(Failure::UnsupportedMode));
+    }
+    assert_eq!(requests.key_fetches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn offsets_detailed_finals_by_the_actual_silence_cut() {
+    let reply = Reply::Finals(
+        r#"[[1,["yo/kBAoKCBoGGgQKAiAg"]],[2,["yo/kBBQKEhoQCAAQsK4VGggKBkJ1Z8O8bg=="]],[3,["yo/kBBcKFRoTCNC7GxCg9zYaCQoHZ8O8emVsLg=="]],[4,["close"]]]"#,
+        None,
+    );
+    let (provider, requests) = fixture(reply, None, "tr-TR").await;
+    let transcript = Dictation::new(provider)
+        .unwrap()
+        .transcribe_with(
+            silence(181).await,
+            Some("gemini-detailed-tr-TR"),
+            None,
+            TranscriptionMode::Segments,
+        )
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "Bugün güzel. Bugün güzel.");
+    let timing = transcript.timing.unwrap();
+    assert_eq!(timing.language, "tr-TR");
+    assert_eq!(timing.duration, 181.0);
+    assert_eq!(timing.segments.len(), 4);
+    for (segment, (text, start, end)) in timing.segments.iter().zip([
+        ("Bugün", 0.0, 0.35),
+        ("güzel.", 0.45, 0.9),
+        ("Bugün", 175.025, 175.375),
+        ("güzel.", 175.475, 175.925),
+    ]) {
+        assert_eq!(segment.text, text);
+        assert!((segment.start - start).abs() < 1e-9);
+        assert!((segment.end - end).abs() < 1e-9);
+    }
+    assert_eq!(requests.terminations.load(Ordering::SeqCst), 2);
+}
+
 async fn assert_single_session(
     model: &'static str,
     recognizer: &'static str,
@@ -316,9 +460,7 @@ async fn assert_single_session(
     chunk_bytes: usize,
     upload_seconds: u64,
 ) {
-    let audio = audio::encode_webm(Bytes::from(vec![0; seconds * audio::BYTES_PER_SECOND]))
-        .await
-        .unwrap();
+    let audio = silence(seconds).await;
     let webm_bytes = audio.len();
     let delay = Duration::from_secs(upload_seconds.saturating_sub(1));
     let (provider, received) = fixture(Reply::Recording(recognizer, delay), None, "en").await;
@@ -394,9 +536,7 @@ async fn transcribes_three_minutes_in_one_detailed_session() {
 
 #[tokio::test]
 async fn joins_sessions_after_three_minutes_for_every_model() {
-    let audio = audio::encode_webm(Bytes::from(vec![0; 181 * audio::BYTES_PER_SECOND]))
-        .await
-        .unwrap();
+    let audio = silence(181).await;
     let first_silent_cut = Duration::from_millis(175_025);
     let tail_duration = Duration::from_secs(181) - first_silent_cut;
     for (model, recognizer, delay, tail_upload) in [
@@ -429,9 +569,7 @@ async fn joins_sessions_after_three_minutes_for_every_model() {
 
 #[tokio::test]
 async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
-    let audio = audio::encode_webm(Bytes::from(vec![0; 32000]))
-        .await
-        .unwrap();
+    let audio = silence(1).await;
     for (model, recognizer, word_parts) in [
         (None, "beyond-a2a-recognizer", None),
         (Some("gemini-smart-en"), "beyond-a2a-recognizer", None),
