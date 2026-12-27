@@ -9,11 +9,11 @@ You don't need a Gemini API key, Google account or
 
 ## Models
 
-| Model ID | What to expect |
-| --- | --- |
-| `gemini-smart` (default) | Applies spoken corrections and may drop earlier sentences. |
-| `gemini-natural` | Preserves more of your speech, including repetitions and false starts. |
-| `gemini-detailed` | Returns word fragments alongside the transcript. |
+| Model ID                 | What to expect                                                         |
+|--------------------------|------------------------------------------------------------------------|
+| `gemini-smart` (default) | Applies spoken corrections and may drop earlier sentences.             |
+| `gemini-natural`         | Preserves more of your speech, including repetitions and false starts. |
+| `gemini-detailed`        | Returns word fragments alongside the transcript.                       |
 
 If you say “Monday, sorry, Tuesday”, `gemini-smart` may keep only “Tuesday”.
 Choose `gemini-natural` to keep the correction itself.
@@ -22,19 +22,32 @@ Choose `gemini-natural` to keep the correction itself.
 
 Upload WAV, WebM, M4A, MP4, MP3, FLAC, AAC or Ogg audio.
 
-`gemini-smart` keeps up to three minutes of speech in one dictation session.
-Gemini can apply spoken corrections within a session, but it may miss some.
-The server sends up to four seconds of audio per second on average.
-Allow at least 45 seconds for a three-minute recording, plus time for
-conversion and Gemini's reply.
+For recordings up to and including 60 seconds, the server sends up to
+128,000 bytes per request without adding delays, regardless of the model.
+For longer recordings, the server uses the selected model's settings.
 
-The server splits longer recordings at the quietest point in the last
-five seconds of each three-minute window.
-`gemini-natural` and `gemini-detailed` use 30-second windows.
+| Model             | Bytes per audio request | Upload speed   |
+|-------------------|------------------------:|----------------|
+| `gemini-smart`    |                  24,000 | 6×             |
+| `gemini-natural`  |                  64,000 | 4×             |
+| `gemini-detailed` |                  64,000 | Uncapped       |
+
+Upload speeds are relative to real time.
+Sending audio too quickly can cause Gemini to miss speech or spoken corrections.
+These limits help prevent that without changing the audio itself.
+
+For example, a two-minute recording takes at least 20 seconds to upload
+at 6× and 30 seconds at 4×.
+Allow extra time for conversion, network delays and Gemini's reply.
+
+Each Gemini model handles up to three minutes per dictation session.
+When more than three minutes remain, the server splits the recording
+at the quietest point between 2:55 and 3:00 in the current session.
 A cut can split a word.
-Each part starts a new session, so a correction in one part can't
-change the transcript of an earlier part.
-The server joins the transcripts in order.
+The server keeps the same upload settings for all parts, including a short
+final part, and joins the transcripts in order.
+Gemini can miss spoken corrections within a session.
+A correction in a later session cannot change an earlier transcript.
 
 ## Optional Google session
 

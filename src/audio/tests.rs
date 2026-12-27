@@ -51,16 +51,14 @@ async fn preserves_samples_across_timestamp_gaps() {
 
 #[test]
 fn splits_near_a_pause_without_losing_or_repeating_samples() {
-    for clip_seconds in [30, 180] {
-        let mut pcm = vec![55; (clip_seconds + 4) * 32000];
-        let pause = (clip_seconds - 3) * 32000..(clip_seconds - 2) * 32000;
-        pcm[..(clip_seconds - 5) * 32000].fill(0);
-        pcm[pause.clone()].fill(0);
-        let parts = split_pcm(Bytes::from(pcm.clone()), clip_seconds);
-        assert_eq!(parts.len(), 2);
-        assert!(pause.contains(&parts[0].len()));
-        assert_eq!(parts.concat(), pcm);
-    }
+    let mut pcm = vec![55; 180 * BYTES_PER_SECOND + 2];
+    let pause = 177 * BYTES_PER_SECOND..178 * BYTES_PER_SECOND;
+    pcm[..175 * BYTES_PER_SECOND].fill(0);
+    pcm[pause.clone()].fill(0);
+    let parts = split_pcm(Bytes::from(pcm.clone()), 180);
+    assert_eq!(parts.len(), 2);
+    assert!(pause.contains(&parts[0].len()));
+    assert_eq!(parts.concat(), pcm);
 }
 
 #[tokio::test]

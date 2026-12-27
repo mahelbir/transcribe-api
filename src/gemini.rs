@@ -32,10 +32,55 @@ const MODEL_SMART: &str = "gemini-smart";
 const MODEL_NATURAL: &str = "gemini-natural";
 const MODEL_DETAILED: &str = "gemini-detailed";
 const UPLOAD_RID_FIRST: usize = 10001;
+const RECORDING_SHORT_BYTES: usize = 60 * audio::BYTES_PER_SECOND;
+const CLIP_SECONDS: usize = 180;
+
+#[derive(Clone, Copy)]
+struct UploadSettings {
+    chunk_bytes: usize,
+    speed: Option<u32>,
+}
+
+impl UploadSettings {
+    const SHORT: Self = Self {
+        chunk_bytes: 128_000,
+        speed: None,
+    };
+    const SMART: Self = Self {
+        chunk_bytes: 24_000,
+        speed: Some(6),
+    };
+    const NATURAL: Self = Self {
+        chunk_bytes: 64_000,
+        speed: Some(4),
+    };
+    const DETAILED: Self = Self {
+        chunk_bytes: 64_000,
+        speed: None,
+    };
+
+    fn for_recording(self, pcm_bytes: usize) -> Self {
+        if pcm_bytes <= RECORDING_SHORT_BYTES {
+            Self::SHORT
+        } else {
+            self
+        }
+    }
+
+    fn upload_duration(&self, pcm_bytes: usize) -> Duration {
+        match self.speed {
+            Some(speed) => {
+                Duration::from_secs_f64(pcm_bytes as f64 / audio::BYTES_PER_SECOND as f64) / speed
+            }
+            None => Duration::ZERO,
+        }
+    }
+}
 
 struct Clip<'a> {
     recognizer: &'a str,
     webm: &'a [u8],
+    chunk_bytes: usize,
     upload_duration: Duration,
 }
 
@@ -59,7 +104,8 @@ impl ChannelRequest {
 }
 
 pub struct Gemini {
-    client: Client,
+    web_client: Client,
+    speech_client: Client,
     session: Session,
     endpoint: String,
     web_url: String,
@@ -117,7 +163,6 @@ impl Gemini {
     fn client_builder() -> reqwest::ClientBuilder {
         Client::builder()
             .https_only(true)
-            .http1_only()
             .redirect(Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(10))
@@ -134,13 +179,14 @@ impl Gemini {
     }
 
     fn with_session(session: Session) -> Result<Self, &'static str> {
-        let client = Self::client_builder()
-            .build()
-            .map_err(|_| "Could not initialize HTTPS")?;
+        let build_client = |builder: reqwest::ClientBuilder| {
+            builder.build().map_err(|_| "Could not initialize HTTPS")
+        };
         Ok(Self {
             endpoint: session.endpoint().to_owned(),
             web_url: format!("{}/app", session::ORIGIN),
-            client,
+            web_client: build_client(Self::client_builder().http1_only())?,
+            speech_client: build_client(Self::client_builder())?,
             session,
             web_key: Mutex::new(None),
         })
@@ -151,7 +197,7 @@ impl Gemini {
         if let Some(web_key) = cached_key.as_ref() {
             return Ok(web_key.clone());
         }
-        let mut response = send(self.client.get(&self.web_url)).await?;
+        let mut response = send(self.web_client.get(&self.web_url)).await?;
         let mut page = Vec::new();
         let mut bytes_left = RESPONSE_LIMIT;
         while let Some(chunk) = read_chunk(&mut response, &mut bytes_left).await? {
@@ -165,7 +211,7 @@ impl Gemini {
     fn request(&self, kind: ChannelRequest, language: &str) -> reqwest::RequestBuilder {
         let terminate = kind == ChannelRequest::Terminate;
         let mut request = self
-            .client
+            .speech_client
             .request(kind.method(), &self.endpoint)
             .header(ACCEPT_ENCODING, "gzip, deflate, br, zstd")
             .header(ACCEPT_LANGUAGE, language)
@@ -363,7 +409,7 @@ impl Channel<'_> {
         let upload_start = Instant::now();
         self.send_upload(&config, next_rid).await?;
         let mut webm_sent = 0;
-        for chunk in clip.webm.chunks(24_000) {
+        for chunk in clip.webm.chunks(clip.chunk_bytes) {
             webm_sent += chunk.len();
             if !clip.upload_duration.is_zero() {
                 let progress = webm_sent as f64 / clip.webm.len() as f64;
@@ -420,10 +466,10 @@ impl Provider for Gemini {
     const MODELS_ADDITIONAL: &'static [&'static str] = &[MODEL_NATURAL, MODEL_DETAILED];
 
     async fn transcribe(&self, recording: Recording) -> Result<Transcript, Failure> {
-        let (recognizer, word_parts) = match recording.model {
-            MODEL_SMART => ("beyond-a2a-recognizer", None),
-            MODEL_NATURAL => ("intelligent-dictation", None),
-            MODEL_DETAILED => ("recognizer", Some(Vec::new())),
+        let (recognizer, word_parts, upload) = match recording.model {
+            MODEL_SMART => ("beyond-a2a-recognizer", None, UploadSettings::SMART),
+            MODEL_NATURAL => ("intelligent-dictation", None, UploadSettings::NATURAL),
+            MODEL_DETAILED => ("recognizer", Some(Vec::new()), UploadSettings::DETAILED),
             _ => return Err(Failure::UnsupportedModel),
         };
         let pcm = audio::decode_audio(recording.audio).await?;
@@ -431,18 +477,14 @@ impl Provider for Gemini {
             word_parts,
             ..Transcript::default()
         };
-        let smart = recording.model == MODEL_SMART;
-        let clip_seconds = if smart { 180 } else { 30 };
-        for part in audio::split_pcm(pcm, clip_seconds) {
-            let upload_duration = if smart {
-                Duration::from_secs_f64(part.len() as f64 / audio::BYTES_PER_SECOND as f64) / 4
-            } else {
-                Duration::ZERO
-            };
+        let upload = upload.for_recording(pcm.len());
+        for part in audio::split_pcm(pcm, CLIP_SECONDS) {
+            let upload_duration = upload.upload_duration(part.len());
             let webm = audio::encode_webm(part).await?;
             let clip = Clip {
                 recognizer,
                 webm: &webm,
+                chunk_bytes: upload.chunk_bytes,
                 upload_duration,
             };
             self.transcribe_clip(clip, &recording.language, &mut transcript)

@@ -23,14 +23,14 @@ const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
 const CLIP_NATURAL: Clip<'_> = Clip {
     recognizer: RECOGNIZER_NATURAL,
     webm: b"audio",
+    chunk_bytes: UploadSettings::SHORT.chunk_bytes,
     upload_duration: Duration::ZERO,
 };
 
 #[derive(Clone, Copy)]
 enum Reply {
     Plain,
-    Recording(&'static str),
-    SmartRecording,
+    Recording(&'static str, Duration),
     Gzip,
     Gap,
     Oversized,
@@ -151,6 +151,7 @@ async fn fixture(
     let replies = received.clone();
     let route = post(async move |Form(fields): Form<HashMap<String,String>>| {
         if fields["count"] == "0" {
+            uploads.upload_times.lock().unwrap().clear();
             let body = r#"[[0,["c","session","",8,15,30000]]]"#;
             return ([("x-http-session-id","sample")],format!("{}\n{body}",body.len()));
         }
@@ -162,16 +163,17 @@ async fn fixture(
         assert_eq!(fields["ofs"],index.to_string());
         let payload = &fields["req0___data__"];
         match (index, response) {
-            (0, Reply::SmartRecording) => {
-                assert_eq!(payload, &protocol::settings("beyond-a2a-recognizer", language));
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(44)).await;
-                tokio::time::resume();
+            (0, Reply::Recording(recognizer, delay)) => {
+                assert_eq!(payload, &protocol::settings(recognizer, language));
+                if !delay.is_zero() {
+                    tokio::time::pause();
+                    tokio::time::advance(delay).await;
+                    tokio::time::resume();
+                }
             }
-            (0, Reply::Recording(recognizer)) => assert_eq!(payload, &protocol::settings(recognizer, language)),
             (0, _) if language == "en-US" => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEJEgcKBWVuLVVT4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwEUCgdSBWVuLVVTKAHAAgHIAgGgAwE="),
             (0, _) => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEGEgQKAmVu4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwERCgRSAmVuKAHAAgHIAgGgAwE="),
-            (1, Reply::Recording(_)) | (_, Reply::SmartRecording) => assert!(!payload.is_empty()),
+            (_, Reply::Recording(..)) => assert!(!payload.is_empty()),
             (1, _) => assert_eq!(payload, "6o6PAQcKBWF1ZGlv"),
             (2, _) => assert_eq!(payload, "GAE="),
             _ => panic!("unexpected upload"),
@@ -255,7 +257,8 @@ async fn fixture(
     let page_requests = received.clone();
     let app = app.route(
         "/app",
-        get(async move || {
+        get(async move |request: Request| {
+            assert_eq!(request.version(), reqwest::Version::HTTP_11);
             let index = page_requests.key_fetches.fetch_add(1, Ordering::SeqCst);
             format!(r#"{{"VVlN6d":"AIza{index:035}"}}"#)
         }),
@@ -264,23 +267,34 @@ async fn fixture(
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut provider = Gemini::new(cookie_file).unwrap();
-    provider.client = Gemini::client_builder().https_only(false).build().unwrap();
+    provider.web_client = Gemini::client_builder()
+        .https_only(false)
+        .http1_only()
+        .build()
+        .unwrap();
+    provider.speech_client = Gemini::client_builder().https_only(false).build().unwrap();
     provider.endpoint = format!("http://{address}/");
     provider.web_url = format!("http://{address}/app");
     (provider, received)
 }
 
-#[tokio::test]
-async fn transcribes_three_minutes_with_one_smart_session() {
-    let audio = audio::encode_webm(Bytes::from(vec![0; 180 * 32000]))
+async fn assert_single_session(
+    model: &'static str,
+    recognizer: &'static str,
+    seconds: usize,
+    chunk_bytes: usize,
+    upload_seconds: u64,
+) {
+    let audio = audio::encode_webm(Bytes::from(vec![0; seconds * audio::BYTES_PER_SECOND]))
         .await
         .unwrap();
     let webm_bytes = audio.len();
-    let (provider, received) = fixture(Reply::SmartRecording, None, "en").await;
+    let delay = Duration::from_secs(upload_seconds.saturating_sub(1));
+    let (provider, received) = fixture(Reply::Recording(recognizer, delay), None, "en").await;
     let transcript = provider
         .transcribe(Recording {
             audio,
-            model: MODEL_SMART,
+            model,
             language: "en".to_owned(),
         })
         .await
@@ -290,17 +304,86 @@ async fn transcribes_three_minutes_with_one_smart_session() {
     assert_eq!(received.openings.load(Ordering::SeqCst), 1);
     assert_eq!(received.terminations.load(Ordering::SeqCst), 1);
     let upload_times = received.upload_times.lock().unwrap();
-    let packets = webm_bytes.div_ceil(24_000);
-    assert!(packets > 1);
+    let packets = webm_bytes.div_ceil(chunk_bytes);
     assert_eq!(upload_times.len(), packets + 2);
     let last = upload_times[packets] - upload_times[0];
     let finish = upload_times[packets + 1] - upload_times[packets];
     let tolerance = Duration::from_millis(500);
     assert!(
-        last.abs_diff(Duration::from_secs(45)) < tolerance,
-        "{last:?}"
+        last.abs_diff(Duration::from_secs(upload_seconds)) < tolerance,
+        "{model} took {last:?}"
     );
     assert!(finish < tolerance, "{finish:?}");
+}
+
+#[tokio::test]
+async fn sends_short_recordings_without_pacing_on_every_model() {
+    for (model, recognizer) in [
+        (MODEL_SMART, "beyond-a2a-recognizer"),
+        (MODEL_NATURAL, RECOGNIZER_NATURAL),
+        (MODEL_DETAILED, "recognizer"),
+    ] {
+        assert_single_session(model, recognizer, 30, 128_000, 0).await;
+        assert_single_session(model, recognizer, 60, 128_000, 0).await;
+    }
+}
+
+#[test]
+fn switches_to_model_upload_settings_only_after_one_minute() {
+    let boundary = 60 * audio::BYTES_PER_SECOND;
+    for (model, chunk_bytes, speed) in [
+        (UploadSettings::SMART, 24_000, Some(6)),
+        (UploadSettings::NATURAL, 64_000, Some(4)),
+        (UploadSettings::DETAILED, 64_000, None),
+    ] {
+        let short = model.for_recording(boundary);
+        assert_eq!(short.chunk_bytes, 128_000);
+        assert_eq!(short.speed, None);
+        let long = model.for_recording(boundary + 2);
+        assert_eq!(long.chunk_bytes, chunk_bytes);
+        assert_eq!(long.speed, speed);
+    }
+}
+
+#[tokio::test]
+async fn transcribes_three_minutes_in_one_smart_session() {
+    assert_single_session(MODEL_SMART, "beyond-a2a-recognizer", 180, 24_000, 30).await;
+}
+
+#[tokio::test]
+async fn transcribes_three_minutes_in_one_natural_session() {
+    assert_single_session(MODEL_NATURAL, RECOGNIZER_NATURAL, 180, 64_000, 45).await;
+}
+
+#[tokio::test]
+async fn transcribes_three_minutes_in_one_detailed_session() {
+    assert_single_session(MODEL_DETAILED, "recognizer", 180, 64_000, 0).await;
+}
+
+#[tokio::test]
+async fn joins_sessions_after_three_minutes_for_every_model() {
+    let audio = audio::encode_webm(Bytes::from(vec![0; 181 * audio::BYTES_PER_SECOND]))
+        .await
+        .unwrap();
+    for (model, recognizer, delay) in [
+        (MODEL_SMART, "beyond-a2a-recognizer", 30),
+        (MODEL_NATURAL, RECOGNIZER_NATURAL, 45),
+        (MODEL_DETAILED, "recognizer", 0),
+    ] {
+        let reply = Reply::Recording(recognizer, Duration::from_secs(delay));
+        let (provider, received) = fixture(reply, None, "en").await;
+        let transcript = provider
+            .transcribe(Recording {
+                audio: audio.clone(),
+                model,
+                language: "en".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, "First part. First part.", "{model}");
+        assert_eq!(received.openings.load(Ordering::SeqCst), 2, "{model}");
+        assert_eq!(received.terminations.load(Ordering::SeqCst), 2, "{model}");
+    }
 }
 
 #[tokio::test]
@@ -318,7 +401,8 @@ async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
             Some(vec!["▁first".to_owned(), "▁part".to_owned()]),
         ),
     ] {
-        let (provider, received) = fixture(Reply::Recording(recognizer), None, "en").await;
+        let (provider, received) =
+            fixture(Reply::Recording(recognizer, Duration::ZERO), None, "en").await;
         let dictation = Dictation::new(provider).unwrap();
         let transcript = dictation
             .transcribe(audio.clone(), model, None)
