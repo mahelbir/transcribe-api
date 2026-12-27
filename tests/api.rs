@@ -400,7 +400,7 @@ async fn rejects_incompatible_transcription_options_before_reading_audio() {
 }
 
 #[tokio::test]
-async fn rejects_verbose_json_without_an_explicit_detailed_model_before_decoding() {
+async fn rejects_verbose_json_without_a_model_that_supports_segment_timestamps() {
     for model in [
         None,
         Some("whisper-1"),
@@ -417,11 +417,9 @@ async fn rejects_verbose_json_without_an_explicit_detailed_model_before_decoding
         assert_eq!(response.status(), 400);
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["param"], "model");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("gemini-detailed")
+        assert_eq!(
+            body["error"]["message"],
+            "Choose a model that supports segment timestamps."
         );
     }
 }

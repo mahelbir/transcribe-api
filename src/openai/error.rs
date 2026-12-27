@@ -56,7 +56,7 @@ impl From<DictationError> for Failure {
                 Self::invalid("model", "This model is not available.")
             }
             DictationError::UnsupportedMode => {
-                Self::invalid("model", "Select gemini-detailed for segment timestamps.")
+                Self::invalid("model", "Choose a model that supports segment timestamps.")
             }
             DictationError::RateLimited => Self::RATE_LIMIT,
             DictationError::Timeout => Self::TIMEOUT,
