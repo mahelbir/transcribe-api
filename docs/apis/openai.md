@@ -13,12 +13,12 @@ If no key is configured, leave the field blank or enter `local` if your app requ
 ## Upload a recording
 
 If you set a key, export `TRANSCRIBE_API_KEY` in your shell and add
-`-H "Authorization: Bearer $TRANSCRIBE_API_KEY"` to both curl commands.
+`-H "Authorization: Bearer $TRANSCRIBE_API_KEY"` to curl commands.
 
 ```bash
 curl http://127.0.0.1:7718/openai/v1/audio/transcriptions \
   -F file=@recording.m4a \
-  -F model=gemini-natural \
+  -F model=gemini-smart \
   -F language=en
 ```
 
@@ -26,6 +26,10 @@ The JSON response contains `text`.
 Models that return word fragments, such as `gemini-detailed`, also include
 `word_parts`.
 Add `-F response_format=text` for plain text.
+
+For more details, see [OpenAI’s transcription API reference][transcriptions].
+
+[transcriptions]: https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create/
 
 ## Models and languages
 

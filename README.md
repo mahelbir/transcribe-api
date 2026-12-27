@@ -2,17 +2,16 @@
 
 [![license](https://img.shields.io/github/license/mahelbir/transcribe-api.svg)](https://github.com/mahelbir/transcribe-api/blob/HEAD/LICENSE)
 
-A local speech-to-text server written in Rust.
-The server sends recordings to a dictation provider and returns the
-transcript in the API format your app expects.
+A self-hosted speech-to-text gateway written in Rust.
+The server sends recordings to a dictation provider and returns the transcript in the API format your app expects.
 
 ## Supported Integrations
 
 - **API formats**
     - [OpenAI](docs/apis/openai.md)
 - **Dictation providers**
-    - [Gemini](docs/providers/gemini.md) uses web dictation with or without
-      Google session cookies. It doesn't use Google AI Studio.
+    - [Gemini](docs/providers/gemini.md) uses web dictation with optional Google session cookies and no Google
+      AI Studio.
 
 ## Usage
 
@@ -46,22 +45,17 @@ The [launcher](#launcher) offers two local modes.
 
 - **Start locally (foreground)** keeps the server in your terminal.
 - **Start locally (background)** lets you close the terminal once the
-  server is ready. Output goes to `target/transcribe-api.log`.
-  On macOS, you can also quit the terminal app. The server runs until you
-  stop it or log out.
-  On Windows, errors go to `target/transcribe-api.err`.
+  server is ready.
 
 ### Launcher
 
-Open the launcher from the project folder.
-
-- On **macOS or Linux**, run `./api.sh`.
-- On **Windows**, run `.\api.bat` or double-click `api.bat`.
+- **macOS or Linux:** `./api.sh`
+- **Windows:** `.\api.bat`
 
 The launcher checks dependencies and creates `.env` from
 [`.env.example`](.env.example) if `.env` is missing.
-The first build can take a few minutes.
-When the launcher prints the API URL, paste it into your app.
+
+The first build can take a few minutes. When the launcher prints the API URL, paste it into your app.
 
 ### Health Check
 
@@ -70,12 +64,12 @@ Check the server without contacting a dictation provider.
 
 ## Configuration
 
-| `.env` variable      | Description                                                                          |
-|----------------------|--------------------------------------------------------------------------------------|
-| `PORT`               | Required local TCP port. The template uses `7718`.                                   |
-| `TRANSCRIBE_API_KEY` | Optional API key shared by all clients.                                              |
-| `DICTATION_LANGUAGE` | Default language for transcription (`en`).                                           |
-| `GEMINI_COOKIE`      | Optional [Google session cookies](docs/providers/gemini.md#optional-google-session). |
+| `.env` variable         | Default                  | Description                                                                          |
+|-------------------------|--------------------------|--------------------------------------------------------------------------------------|
+| `PORT`                  | `7718` in `.env.example` | Required local TCP port.                                                             |
+| `TRANSCRIBE_API_KEY`    | None                     | Optional API key shared by all clients.                                              |
+| `DICTATION_LANGUAGE`    | `en`                     | Default language for transcription.                                                  |
+| `GEMINI_COOKIE`         | None                     | Optional [Google session cookies](docs/providers/gemini.md#optional-google-session). |
 
 ### Model Selection
 
