@@ -23,6 +23,8 @@ Keep these guidelines independent of which integrations are registered.
   hides the gap.
 - Read settings in `src/settings.rs`. Check shell overrides of `.env` in
   `tests/compose.rs` when wiring settings through `docker-compose.yaml`.
+- Keep `api.sh` and `api.bat` symmetric: apply launcher behavior, menu
+  options, CLI arguments, and prompts to both scripts together.
 - In `docs/providers/`, document provider setup, capabilities and behavior.
   Never include API format details, even in examples.
 - In `docs/apis/`, describe the client contract in terms of capabilities.

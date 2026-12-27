@@ -70,22 +70,28 @@ start_service() (
   launchctl kickstart -p "$service_target"
 )
 
-stop_server() {
-  local server_pid server_pids attempt docker_server docker_env=.env
+stop_local_server() {
+  local server_pid server_pids attempt
   server_pids="$(find_local_server)"
-  if [[ -n "$server_pids" ]]; then
-    for server_pid in $server_pids; do
-      kill -INT "$server_pid"
-      for ((attempt = 0; attempt < 100; attempt++)); do
-        kill -0 "$server_pid" 2>/dev/null || break
-        sleep 0.1
-      done
-      if kill -0 "$server_pid" 2>/dev/null; then
-        fail "Shutdown requested. The server is still running."
-      fi
+  [[ -n "$server_pids" ]] || return 1
+  for server_pid in $server_pids; do
+    kill -INT "$server_pid"
+    for ((attempt = 0; attempt < 100; attempt++)); do
+      kill -0 "$server_pid" 2>/dev/null || break
+      sleep 0.1
     done
-    remove_service
-    printf 'Local server stopped.\n'
+    if kill -0 "$server_pid" 2>/dev/null; then
+      fail "Shutdown requested. The server is still running."
+    fi
+  done
+  remove_service
+  printf 'Local server stopped.\n'
+}
+
+stop_server() {
+  local docker_server docker_env=.env
+  if stop_local_server; then
+    return
   elif docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     [[ -f "$docker_env" ]] || docker_env=.env.example
     docker_server="$(docker compose --env-file "$docker_env" ps --quiet transcribe-api)"
@@ -126,7 +132,16 @@ start_background() {
 }
 
 start_local() {
-  [[ -z "$(find_local_server)" ]] || fail "The local server is already running."
+  local should_restart=0 restart_answer=""
+  if [[ -n "$(find_local_server)" ]]; then
+    [[ -t 0 ]] || fail "The local server is already running."
+    printf 'The local server is already running. Restart? [y/N] '
+    IFS= read -r restart_answer || return 0
+    case "$restart_answer" in
+      y|Y|yes|YES) should_restart=1 ;;
+      *) return 0 ;;
+    esac
+  fi
   if ! rustc --version >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then
     fail "Install Rust and Cargo from https://rustup.rs/ and reopen the terminal."
   fi
@@ -139,6 +154,9 @@ start_local() {
   fi
 
   cargo build --release --locked --target-dir target
+  if (( should_restart )); then
+    stop_local_server || true
+  fi
   if [[ "$1" == background ]]; then
     start_background
   else

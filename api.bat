@@ -47,13 +47,31 @@ set "launch_mode=background"
 
 :local
 call :prepare_env || goto finish
-call :check_local || goto finish
+set "should_restart="
+call :check_local
+if "%errorlevel%"=="3" goto prompt_restart
+if errorlevel 1 goto finish
+goto check_tools
+
+:prompt_restart
+choice /c yn /n /m "The local server is already running. Restart? [y/N] "
+if errorlevel 2 goto success
+if not errorlevel 1 goto finish
+set "should_restart=1"
+
+:check_tools
 rustc --version >nul 2>&1 || goto rust_missing
 cargo --version >nul 2>&1 || goto rust_missing
 ffmpeg -hide_banner -protocols 2>nul | findstr /r /x /c:" *fd *" >nul
 if errorlevel 1 goto ffmpeg_missing
 ffmpeg -hide_banner -encoders 2>nul | findstr /c:" libopus " >nul
 if errorlevel 1 goto ffmpeg_missing
+if not defined should_restart goto build_local
+call :stop_local
+if "%errorlevel%"=="2" goto build_local
+if errorlevel 1 goto finish
+
+:build_local
 cargo build --release --locked --target-dir target || goto finish
 if "%launch_mode%"=="background" goto start_background
 "%server_path%" || goto finish
@@ -74,21 +92,33 @@ if errorlevel 1 goto finish
 goto success
 
 :stop
-set "launch_mode=stop"
-call :check_local
+call :stop_local
 if "%errorlevel%"=="2" goto stop_docker
 if errorlevel 1 goto finish
 goto success
 
+:stop_local
+set "local_action=stop"
+call :run_local_check
+exit /b %errorlevel%
+
 :check_local
+set "local_action=check"
+call :run_local_check
+exit /b %errorlevel%
+
+:run_local_check
 powershell.exe -NoProfile -NonInteractive -Command ^
     "$ErrorActionPreference = 'Stop';" ^
     "$servers = Get-Process -Name transcribe-api -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:server_path };" ^
-    "if ($env:launch_mode -eq 'stop') {" ^
+    "if ($env:local_action -eq 'stop') {" ^
     "    if (!$servers) { exit 2 };" ^
     "    foreach ($server in $servers) { Stop-Process -InputObject $server; if (!$server.WaitForExit(10000)) { throw 'The server is still running.' } };" ^
     "    Write-Output 'Local server stopped.'" ^
-    "} elseif ($servers) { throw 'The local server is already running.' }"
+    "} elseif ($servers) {" ^
+    "    if ([Console]::IsInputRedirected) { throw 'The local server is already running.' };" ^
+    "    exit 3" ^
+    "}"
 exit /b %errorlevel%
 
 :stop_docker
