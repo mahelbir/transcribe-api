@@ -3,6 +3,7 @@ use std::sync::Arc;
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
+    http::HeaderName,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -11,12 +12,14 @@ use tokio_util::sync::CancellationToken;
 
 mod error;
 mod request;
+mod stream;
 
-use crate::dictation::{Dictation, DictationError};
+use crate::dictation::{Dictation, DictationError, TranscriptionMode};
 use error::Failure;
-use request::TranscriptionRequest;
+use request::{ResponseFormat, TranscriptionRequest};
 
 pub const BASE_PATH: &str = "/openai/v1";
+pub(crate) const IGNORED_PARAMETERS: HeaderName = HeaderName::from_static("x-ignored-parameters");
 const MODELS_PATH: &str = "/models";
 const TRANSCRIPTIONS_PATH: &str = "/audio/transcriptions";
 
@@ -54,14 +57,45 @@ async fn transcribe(
         .run_until_cancelled(TranscriptionRequest::parse(form))
         .await
         .ok_or(DictationError::Unavailable)??;
+    let ignored = request.ignored.join(", ");
+    let response = transcription_response(dictation, request).await?;
+    if ignored.is_empty() {
+        return Ok(response);
+    }
+    Ok(([(IGNORED_PARAMETERS, ignored)], response).into_response())
+}
+
+async fn transcription_response(
+    dictation: Arc<Dictation>,
+    request: TranscriptionRequest,
+) -> Result<Response, Failure> {
+    if request.stream {
+        return stream::transcribe(dictation, request).await;
+    }
+    let mode = match request.format {
+        ResponseFormat::VerboseJson => TranscriptionMode::Segments,
+        ResponseFormat::Text | ResponseFormat::Json => TranscriptionMode::Standard,
+    };
     let transcript = dictation
-        .transcribe(request.audio, request.model.as_deref(), request.language)
+        .transcribe_with(
+            request.audio,
+            request.model.as_deref(),
+            request.language,
+            mode,
+        )
         .await?;
-    if request.plain_text {
+    if request.format == ResponseFormat::Text {
         return Ok(transcript.text.into_response());
     }
     let mut body = json!({"text":transcript.text});
-    if let Some(word_parts) = transcript.word_parts {
+    if request.format == ResponseFormat::VerboseJson {
+        let timing = transcript.timing.ok_or(DictationError::Upstream)?;
+        body["duration"] = json!(timing.duration);
+        body["language"] = json!(timing.language);
+        body["segments"] = timing.segments.into_iter().enumerate().map(|(id, segment)| {
+            json!({"id":id, "start":segment.start, "end":segment.end, "text":segment.text})
+        }).collect();
+    } else if let Some(word_parts) = transcript.word_parts {
         body["word_parts"] = json!(word_parts);
     }
     Ok(Json(body).into_response())

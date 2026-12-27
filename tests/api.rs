@@ -7,7 +7,10 @@ use tokio::{
     time,
 };
 use transcribe_api::{
-    dictation::{Dictation, DictationError, Provider, Recording, Transcript},
+    dictation::{
+        Dictation, DictationError, Provider, Recording, Transcript, TranscriptSegment,
+        TranscriptTiming, TranscriptionMode,
+    },
     gemini::Gemini,
     openai, router_with_api_key,
 };
@@ -57,7 +60,45 @@ async fn accepts_web_and_desktop_uploads_without_a_configured_key() {
             .unwrap();
         assert_eq!(response.status(), 200, "{origin}");
         assert_eq!(response.headers()["access-control-allow-origin"], "*");
-        assert_eq!(response.json::<Value>().await.unwrap()["text"], "6");
+        assert!(!response.headers().contains_key("x-ignored-parameters"));
+        assert_eq!(response.json::<Value>().await.unwrap(), json!({"text":"6"}));
+    }
+}
+
+#[tokio::test]
+async fn reports_only_ignored_names_to_web_clients() {
+    let base = serve_with_provider(UploadProvider, None).await;
+    for (format, prompt, temperature) in [("text", "", "0"), ("json", "private", "0.7")] {
+        let response = Client::new()
+            .post(format!("{base}/openai/v1/audio/transcriptions"))
+            .header("origin", "https://example.org")
+            .multipart(
+                multipart::Form::new()
+                    .text("file", "sample")
+                    .text("response_format", format)
+                    .text("keywords[]", "one")
+                    .text("keywords[]", "two")
+                    .text("keywords", "three")
+                    .text("temperature", temperature)
+                    .text("prompt", prompt),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()["access-control-expose-headers"],
+            "x-ignored-parameters"
+        );
+        assert_eq!(
+            response.headers()["x-ignored-parameters"],
+            "prompt, temperature, keywords"
+        );
+        if format == "text" {
+            assert_eq!(response.text().await.unwrap(), "6");
+        } else {
+            assert_eq!(response.json::<Value>().await.unwrap(), json!({"text":"6"}));
+        }
     }
 }
 
@@ -301,10 +342,12 @@ async fn rejects_missing_audio_and_unsupported_formats() {
             multipart::Form::new().text("response_format", "srt"),
             "response_format",
         ),
-        (multipart::Form::new().text("stream", "true"), "stream"),
+        (multipart::Form::new().text("stream", "yes"), "stream"),
         (
-            multipart::Form::new().text("temperature", "1e-1000"),
-            "temperature",
+            multipart::Form::new()
+                .text("prompt", "")
+                .text("prompt", "x"),
+            "prompt",
         ),
         (multipart::Form::new().text("file", ""), "file"),
         (
@@ -320,6 +363,69 @@ async fn rejects_missing_audio_and_unsupported_formats() {
     }
 }
 
+#[tokio::test]
+async fn rejects_incompatible_transcription_options_before_reading_audio() {
+    let form = multipart::Form::new;
+    let timestamps = "timestamp_granularities";
+    let verbose = || form().text("response_format", "verbose_json");
+    for (options, param) in [
+        (
+            form().text("timestamp_granularities[]", "segment"),
+            timestamps,
+        ),
+        (verbose().text(timestamps, "word"), timestamps),
+        (
+            verbose()
+                .text(timestamps, "segment")
+                .text("timestamp_granularities[]", "segment"),
+            timestamps,
+        ),
+        (verbose().text("stream", "1"), "stream"),
+        (
+            form()
+                .text("stream", "true")
+                .text("response_format", "text"),
+            "stream",
+        ),
+        (form().text("include[]", "logprobs"), "form"),
+        (form().text("response_format", "vtt"), "response_format"),
+    ] {
+        let response = upload(options).await;
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["param"],
+            param
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_verbose_json_without_an_explicit_detailed_model_before_decoding() {
+    for model in [
+        None,
+        Some("whisper-1"),
+        Some("gemini-smart"),
+        Some("gemini-natural-tr"),
+    ] {
+        let mut form = multipart::Form::new()
+            .text("response_format", "verbose_json")
+            .text("file", "invalid");
+        if let Some(model) = model {
+            form = form.text("model", model);
+        }
+        let response = upload(form).await;
+        assert_eq!(response.status(), 400);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["param"], "model");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("gemini-detailed")
+        );
+    }
+}
+
 async fn serve() -> String {
     serve_with_api_key(None).await
 }
@@ -329,6 +435,242 @@ async fn serve_with_api_key(transcribe_api_key: Option<&str>) -> String {
 }
 
 struct UploadProvider;
+
+struct DetailedProvider;
+
+impl Provider for DetailedProvider {
+    const ID: &'static str = "gemini";
+    const MODEL_DEFAULT: &'static str = "gemini-detailed";
+
+    async fn transcribe(&self, _: Recording) -> Result<Transcript, DictationError> {
+        Ok(Transcript {
+            text: "one two".into(),
+            word_parts: Some(vec!["one".into(), "two".into()]),
+            timing: None,
+        })
+    }
+
+    async fn transcribe_with(
+        &self,
+        recording: Recording,
+        mode: TranscriptionMode,
+    ) -> Result<Transcript, DictationError> {
+        let language = recording.language.clone();
+        let mut transcript = self.transcribe(recording).await?;
+        if matches!(mode, TranscriptionMode::Segments) {
+            transcript.timing = Some(TranscriptTiming {
+                duration: 4.5,
+                language,
+                segments: [(0.2, 1.1, "one"), (2.7, 4.0, "two")]
+                    .map(|(start, end, text)| TranscriptSegment {
+                        start,
+                        end,
+                        text: text.into(),
+                    })
+                    .into(),
+            });
+        }
+        Ok(transcript)
+    }
+}
+
+#[tokio::test]
+async fn returns_provider_segment_times_only_for_verbose_json() {
+    let base = serve_with_provider(DetailedProvider, None).await;
+    let post = |form| {
+        Client::new()
+            .post(format!("{base}/openai/v1/audio/transcriptions"))
+            .multipart(form)
+            .send()
+    };
+    let sample = || multipart::Form::new().text("file", "sample");
+    let default = post(sample()).await.unwrap();
+    assert_eq!(
+        default.json::<Value>().await.unwrap(),
+        json!({"text":"one two", "word_parts":["one","two"]})
+    );
+    for form in [
+        sample().text("response_format", "verbose_json"),
+        sample()
+            .text("timestamp_granularities[]", "segment")
+            .text("response_format", "verbose_json"),
+        sample()
+            .text("response_format", "verbose_json")
+            .text("timestamp_granularities", "segment"),
+    ] {
+        let response = post(form.text("model", "gemini-detailed-en-US"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"text":"one two", "language":"en-US", "duration":4.5, "segments":[
+                {"id":0, "start":0.2, "end":1.1, "text":"one"},
+                {"id":1, "start":2.7, "end":4.0, "text":"two"}
+            ]})
+        );
+    }
+}
+
+#[derive(Clone, Default)]
+struct StreamProvider {
+    finish: Arc<tokio::sync::Notify>,
+    disconnected: Arc<tokio::sync::Notify>,
+}
+
+impl Provider for StreamProvider {
+    const ID: &'static str = "stream";
+    const MODEL_DEFAULT: &'static str = "stream-test";
+
+    async fn transcribe(&self, _: Recording) -> Result<Transcript, DictationError> {
+        Err(DictationError::UnsupportedMode)
+    }
+
+    async fn transcribe_with(
+        &self,
+        recording: Recording,
+        mode: TranscriptionMode,
+    ) -> Result<Transcript, DictationError> {
+        let TranscriptionMode::Streaming(updates) = mode else {
+            return self.transcribe(recording).await;
+        };
+        if recording.audio == "silence" {
+            return Ok(Transcript::default());
+        }
+        if recording.audio == "early failure" {
+            return Err(DictationError::Upstream);
+        }
+        updates.send("Gün".into()).await.unwrap();
+        if recording.audio == "failure" {
+            return Err(DictationError::Upstream);
+        }
+        tokio::select! {
+            _ = updates.closed() => {
+                self.disconnected.notify_one();
+                return Err(DictationError::Unavailable);
+            }
+            _ = self.finish.notified() => {}
+        }
+        updates.send("aydın".into()).await.unwrap();
+        Ok(Transcript {
+            text: "Günaydın".into(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn upload_stream(provider: impl Provider, sample: &'static str) -> reqwest::Response {
+    let base = serve_with_provider(provider, None).await;
+    Client::new()
+        .post(format!("{base}/openai/v1/audio/transcriptions"))
+        .timeout(Duration::from_secs(5))
+        .multipart(
+            multipart::Form::new()
+                .text("file", sample)
+                .text("stream", "true")
+                .text("temperature", "1e-1000"),
+        )
+        .send()
+        .await
+        .unwrap()
+}
+
+fn stream_events(body: &str) -> Vec<Value> {
+    assert!(body.ends_with("\n\n"));
+    body.split_terminator("\n\n")
+        .map(|event| serde_json::from_str(event.strip_prefix("data: ").unwrap()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn ends_a_silent_stream_without_inventing_a_delta() {
+    let base = serve_with_provider(StreamProvider::default(), None).await;
+    let response = Client::new()
+        .post(format!("{base}/openai/v1/audio/transcriptions"))
+        .timeout(Duration::from_secs(5))
+        .multipart(
+            multipart::Form::new()
+                .text("response_format", "json")
+                .text("stream", "1")
+                .text("file", "silence"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key("x-ignored-parameters"));
+    assert_eq!(
+        stream_events(&response.text().await.unwrap()),
+        [json!({"type":"transcript.text.done","text":""})]
+    );
+}
+
+#[tokio::test]
+async fn ends_failed_streams_with_an_error_instead_of_done() {
+    let response = upload_stream(StreamProvider::default(), "failure").await;
+    let events = stream_events(&response.text().await.unwrap());
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["delta"], "Gün");
+    assert_eq!(events[1]["error"]["code"], "upstream_error");
+}
+
+#[tokio::test]
+async fn returns_http_502_when_the_provider_fails_before_the_first_delta() {
+    let response = upload_stream(StreamProvider::default(), "early failure").await;
+    assert_eq!(response.status(), 502);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert!(!response.headers().contains_key("x-ignored-parameters"));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "upstream_error");
+    assert_eq!(body["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn reports_errors_before_the_first_delta_as_http_errors() {
+    let response = upload_stream(StreamProvider::default(), "").await;
+    assert_eq!(response.status(), 400);
+    assert!(!response.headers().contains_key("x-ignored-parameters"));
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["param"],
+        "file"
+    );
+}
+
+#[tokio::test]
+async fn closes_the_update_channel_on_disconnect() {
+    let provider = StreamProvider::default();
+    let response = upload_stream(provider.clone(), "sample").await;
+    assert_eq!(response.status(), 200);
+    drop(response);
+    time::timeout(Duration::from_secs(5), provider.disconnected.notified())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn delivers_text_before_completion_then_one_final_event() {
+    let provider = StreamProvider::default();
+    let mut response = upload_stream(provider.clone(), "sample").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(response.headers()["x-ignored-parameters"], "temperature");
+    let mut first = Vec::new();
+    while !first.ends_with(b"\n\n") {
+        first.extend(response.chunk().await.unwrap().unwrap());
+    }
+    assert_eq!(
+        stream_events(std::str::from_utf8(&first).unwrap()),
+        [json!({"type":"transcript.text.delta","delta":"Gün"})]
+    );
+    provider.finish.notify_one();
+    assert_eq!(
+        stream_events(&response.text().await.unwrap()),
+        [
+            json!({"type":"transcript.text.delta","delta":"aydın"}),
+            json!({"type":"transcript.text.done","text":"Günaydın"}),
+        ]
+    );
+}
 
 impl Provider for UploadProvider {
     const ID: &'static str = "upload";

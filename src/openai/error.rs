@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Debug)]
 pub(crate) struct Failure {
@@ -56,7 +56,7 @@ impl From<DictationError> for Failure {
                 Self::invalid("model", "This model is not available.")
             }
             DictationError::UnsupportedMode => {
-                Self::invalid("model", "This model does not support segment timestamps.")
+                Self::invalid("model", "Select gemini-detailed for segment timestamps.")
             }
             DictationError::RateLimited => Self::RATE_LIMIT,
             DictationError::Timeout => Self::TIMEOUT,
@@ -85,19 +85,21 @@ impl From<MultipartError> for Failure {
     }
 }
 
-impl IntoResponse for Failure {
-    fn into_response(self) -> Response {
+impl Failure {
+    pub(super) fn body(self) -> Value {
         let category = match self.status {
             StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
             http_status if http_status.is_client_error() => "invalid_request_error",
             _ => "server_error",
         };
-        (
-            self.status,
-            Json(json!({"error": {
-                "message": self.message, "code": self.code, "type": category, "param": self.param,
-            }})),
-        )
-            .into_response()
+        json!({"error": {
+            "message": self.message, "code": self.code, "type": category, "param": self.param,
+        }})
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body())).into_response()
     }
 }

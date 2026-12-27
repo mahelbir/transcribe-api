@@ -6,29 +6,31 @@ use bytes::Bytes;
 use super::error::Failure;
 use crate::dictation::{Language, parse_language};
 
-const FORM_FIELDS: [&str; 8] = [
+const IGNORED_FIELDS: [&str; 3] = ["prompt", "temperature", "keywords"];
+const FORM_FIELDS: [&str; 7] = [
     "file",
     "model",
     "language",
     "languages",
     "response_format",
     "stream",
-    "prompt",
-    "temperature",
+    "timestamp_granularities",
 ];
+
+#[derive(PartialEq)]
+pub enum ResponseFormat {
+    Json,
+    Text,
+    VerboseJson,
+}
 
 pub struct TranscriptionRequest {
     pub audio: Bytes,
     pub model: Option<String>,
     pub language: Option<Language>,
-    pub plain_text: bool,
-}
-
-fn is_zero_temperature(temperature: &str) -> bool {
-    let mantissa = temperature
-        .split_once(['e', 'E'])
-        .map_or(temperature, |(mantissa, _)| mantissa);
-    temperature.parse::<f32>() == Ok(0.0) && !mantissa.contains(|digit| matches!(digit, '1'..='9'))
+    pub format: ResponseFormat,
+    pub stream: bool,
+    pub ignored: Vec<&'static str>,
 }
 
 impl TranscriptionRequest {
@@ -36,16 +38,20 @@ impl TranscriptionRequest {
         let mut model = None;
         let mut audio = Bytes::new();
         let mut language = None;
-        let mut plain_text = false;
+        let mut format = ResponseFormat::Json;
+        let mut stream = false;
         let mut fields = HashSet::new();
         while let Some(field) = form.next_field().await? {
             let field_name = match field.name() {
                 Some("languages[]") => "languages",
+                Some("keywords[]") => "keywords",
+                Some("timestamp_granularities[]") => "timestamp_granularities",
                 Some(name) => name,
                 None => "",
             };
             let name = FORM_FIELDS
                 .into_iter()
+                .chain(IGNORED_FIELDS)
                 .find(|name| *name == field_name)
                 .ok_or(Failure::invalid("form", "Unsupported multipart field."))?;
             if name == "languages" && fields.contains("language")
@@ -53,8 +59,11 @@ impl TranscriptionRequest {
             {
                 return Err(Failure::invalid("languages", "Provide one language hint."));
             }
-            if !fields.insert(name) {
+            if !fields.insert(name) && name != "keywords" {
                 return Err(Failure::invalid(name, "Only one value is supported."));
+            }
+            if IGNORED_FIELDS.contains(&name) {
+                continue;
             }
             let content = field.bytes().await?;
             if name == "file" {
@@ -71,17 +80,45 @@ impl TranscriptionRequest {
                         parse_language(code).map_err(|message| Failure::invalid(name, message))?,
                     )
                 }
-                ("response_format", "text") => plain_text = true,
-                ("response_format", "json") | ("stream", "false" | "0") | ("prompt", "") => {}
-                ("temperature", temperature) if is_zero_temperature(temperature) => {}
-                _ => return Err(Failure::invalid(name, "Unsupported transcription option.")),
+                ("response_format", "text") => format = ResponseFormat::Text,
+                ("response_format", "verbose_json") => format = ResponseFormat::VerboseJson,
+                ("timestamp_granularities", "segment") => {}
+                ("stream", "true" | "1") => stream = true,
+                ("response_format", "json") | ("stream", "false" | "0") => {}
+                ("timestamp_granularities", _) => {
+                    return Err(Failure::invalid(
+                        name,
+                        "Use segment with response_format=verbose_json.",
+                    ));
+                }
+                ("response_format", _) => {
+                    return Err(Failure::invalid(name, "Use json, text, or verbose_json."));
+                }
+                _ => return Err(Failure::invalid(name, "Use true, false, 1, or 0.")),
             }
+        }
+        if stream && format != ResponseFormat::Json {
+            return Err(Failure::invalid(
+                "stream",
+                "Streaming requires response_format=json.",
+            ));
+        }
+        if fields.contains("timestamp_granularities") && format != ResponseFormat::VerboseJson {
+            return Err(Failure::invalid(
+                "timestamp_granularities",
+                "Segment timestamps require response_format=verbose_json.",
+            ));
         }
         Ok(Self {
             audio,
             model,
             language,
-            plain_text,
+            format,
+            stream,
+            ignored: IGNORED_FIELDS
+                .into_iter()
+                .filter(|name| fields.contains(name))
+                .collect(),
         })
     }
 }

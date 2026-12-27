@@ -37,18 +37,75 @@ curl http://127.0.0.1:7718/openai/v1/models
 
 Use the full `id` from the list, such as `gemini-smart`. You can append a language code, as in `gemini-smart-en-US`.
 
-Omit `model` or leave it blank to use the
+For default and streaming requests, omit `model` or leave it blank to use the
 [default model](../../README.md#model-selection).
-If your app sends an unknown model ID, the server logs a warning and
-uses the default model.
+In both modes, the server logs a warning and uses the default model if
+your app sends an unknown model ID.
 
 Send one language hint (`language` or `languages[]`).
 It overrides the [model's language suffix](../../README.md#language-selection).
 An invalid language suffix on a known model returns HTTP 400.
 
+## Compatibility
+
+| Mode | Multipart fields | Response |
+| --- | --- | --- |
+| Default | `file`, optional `model` | JSON or plain text |
+| Streaming | Add `stream=true` or `stream=1` | Server-sent events |
+| Segment timestamps | Set `model=gemini-detailed` and `response_format=verbose_json` | JSON with timed segments |
+
+### Supported
+
+All models support `response_format=json` (the default), plain text and
+streaming.
+To stream, add `-F stream=true` to the upload example and keep the JSON format.
+Streaming starts after the file upload.
+Live microphone input isn't supported.
+
+Append each `transcript.text.delta` event's `delta` exactly as received.
+Each piece is final.
+[Gemini Smart](../providers/gemini.md#streaming-and-segment-times) may send
+the entire transcript in one piece.
+On success, `transcript.text.done` contains the full transcript in `text`.
+
+For timestamps, select `gemini-detailed` explicitly.
+You can include a language suffix, as in `gemini-detailed-en-US`.
+With `response_format=verbose_json`, `timestamp_granularities[]=segment` is
+optional.
+The response includes `text`, total `duration` in seconds, `language` and
+`segments`.
+The server reports the language it sent to Gemini.
+It doesn't detect the language from the recording.
+
+Each segment includes a zero-based `id`, `text`, `start` and `end`.
+Both times are in seconds from the start of the recording, even across
+dictation sessions.
+The server returns HTTP 502 if segment times are missing or inconsistent.
+
+Strict SDK validation may reject these segments because Gemini doesn't supply
+`avg_logprob`, `compression_ratio`, `no_speech_prob`, `seek`, `temperature` or
+`tokens`.
+The server omits all six fields.
+
+### Ignored
+
+The server accepts `prompt`, `temperature` and `keywords` without using them.
+You can repeat `keywords` or its alias `keywords[]`.
+On success, the `X-Ignored-Parameters` response header lists each supplied
+name once, without values.
+Both keyword forms appear as `keywords`.
+
+### Unsupported
+
+The server returns HTTP 400 for these requests.
+
+- Streaming with `text` or `verbose_json`.
+- `verbose_json` with a missing, blank, unknown or non-Detailed model.
+- `timestamp_granularities[]` without `verbose_json`.
+- Word timestamps, speaker diarization, logprobs, subtitles (`srt` or `vtt`),
+  unknown fields or unsupported response formats.
+
 ## Limits
 
 - Send one file per `multipart/form-data` request.
 - Set your client's timeout to cover both the upload and transcription.
-- Leave `prompt` empty and omit `temperature` or set it to zero.
-- No streaming, subtitles, timestamps or speaker labels.

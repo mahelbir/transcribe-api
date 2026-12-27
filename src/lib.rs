@@ -79,6 +79,7 @@ pub fn router_with_api_key(
     .layer(
         CorsLayer::new()
             .allow_origin(Any)
+            .expose_headers([openai::IGNORED_PARAMETERS])
             .allow_methods([Method::GET, Method::HEAD, Method::POST])
             .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
     )
