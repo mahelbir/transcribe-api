@@ -14,7 +14,7 @@ impl Provider for TimingProvider {
                 .0
                 .as_ref()
                 .map(|(duration, intervals)| TranscriptTiming {
-                    language: recording.language,
+                    language: recording.language.unwrap(),
                     duration: *duration,
                     segments: intervals
                         .iter()
@@ -100,7 +100,7 @@ async fn cancels_direct_calls_to_default_bytes_and_file_handlers() {
         Recording {
             audio,
             model: DefaultProvider::MODEL_DEFAULT.into(),
-            language: "en".into(),
+            language: Some("en".into()),
         }
     }
 
@@ -230,7 +230,7 @@ impl Provider for LocalProvider {
 
     async fn transcribe(&self, recording: Recording) -> Result<Transcript, DictationError> {
         Ok(Transcript {
-            text: format!("{} {}", recording.model, recording.language),
+            text: format!("{} {}", recording.model, recording.language.unwrap()),
             ..Default::default()
         })
     }

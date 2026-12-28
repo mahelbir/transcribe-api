@@ -45,7 +45,7 @@ pub enum RecordingAudio {
 
 pub struct Recording<Audio = Bytes> {
     pub audio: Audio,
-    pub language: String,
+    pub language: Option<String>,
     pub model: String,
 }
 
@@ -151,6 +151,7 @@ pub trait Provider: Send + Sync + 'static {
     const ID: &'static str;
     const MODEL_DEFAULT: &'static str = "";
     const MODELS_ADDITIONAL: &'static [&'static str] = &[];
+    const MODELS_LANGUAGE_AUTOMATIC: &'static [&'static str] = &[];
 
     fn model_ids(&self) -> Vec<String> {
         std::iter::once(Self::MODEL_DEFAULT)
@@ -218,6 +219,7 @@ type TranscriptionFuture<'a> =
 
 trait Transcriber: Send + Sync {
     fn model_ids(&self) -> Vec<String>;
+    fn detects_language(&self, model: &str) -> bool;
 
     fn transcribe_boxed(
         &self,
@@ -229,6 +231,10 @@ trait Transcriber: Send + Sync {
 impl<P: Provider> Transcriber for P {
     fn model_ids(&self) -> Vec<String> {
         Provider::model_ids(self)
+    }
+
+    fn detects_language(&self, model: &str) -> bool {
+        P::MODELS_LANGUAGE_AUTOMATIC.contains(&model)
     }
 
     fn transcribe_boxed(
@@ -437,15 +443,15 @@ impl Dictation {
         mode: TranscriptionMode,
     ) -> Result<Transcript, DictationError> {
         let (model, model_language) = self.select_model(model_id, &mode)?;
-        let language = language
-            .or(model_language)
-            .unwrap_or_else(|| self.language_default.clone());
+        let language = language.or(model_language).or_else(|| {
+            (!model.transcriber.detects_language(&model.id)).then(|| self.language_default.clone())
+        });
         if matches!(&audio, RecordingAudio::Bytes(bytes) if bytes.is_empty()) {
             return Err(DictationError::MissingAudio);
         }
         let recording = Recording {
             audio,
-            language: language.0,
+            language: language.map(|language| language.0),
             model: model.id,
         };
         let updates = mode.updates().cloned();

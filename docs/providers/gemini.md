@@ -18,6 +18,14 @@ You don't need a Gemini API key, Google account or
 If you say “Monday, sorry, Tuesday”, `gemini-smart` may keep only “Tuesday”.
 Choose `gemini-natural` to keep the correction itself.
 
+## Language selection
+
+Without a language hint, `gemini-smart` detects the language from the audio.
+It can follow language changes within a recording.
+
+`gemini-natural` and `gemini-detailed` use `DICTATION_LANGUAGE` when you omit
+the hint. The default is `en`.
+
 ## Streaming and segment times
 
 All three models stream text as Gemini finalizes it.

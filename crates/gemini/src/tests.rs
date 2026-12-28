@@ -18,8 +18,9 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::Notify};
 use transcribe_audio::fixtures::silent_webm;
-use transcribe_core::Dictation;
+use transcribe_core::{Dictation, parse_language};
 
+const RECOGNIZER_SMART: &str = "beyond-a2a-recognizer";
 const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
 const CLIP_NATURAL: Clip<'_> = Clip {
     seconds: 0.0..1.0,
@@ -163,8 +164,9 @@ fn assert_client_hints(request: &Request) {
 async fn fixture(
     response: Reply,
     cookie_file: Option<&Path>,
-    language: &'static str,
+    language: impl Into<Option<&'static str>>,
 ) -> (Gemini, Arc<ChannelRequests>) {
+    let language = language.into();
     let received = Arc::new(ChannelRequests::default());
     let uploads = received.clone();
     let replies = received.clone();
@@ -192,7 +194,7 @@ async fn fixture(
         }
         match (index, response) {
             (_, Reply::Finals(..)) => assert!(!payload.is_empty()),
-            (_, Reply::TerminationDelayed) if language == "tr" => assert!(!payload.is_empty()),
+            (_, Reply::TerminationDelayed) if language == Some("tr") => assert!(!payload.is_empty()),
             (0, Reply::Recording(recognizer, delay)) => {
                 assert_eq!(payload, &protocol::settings(recognizer, language));
                 if !delay.is_zero() && uploads.openings.load(Ordering::SeqCst) == 1 {
@@ -201,7 +203,7 @@ async fn fixture(
                     tokio::time::resume();
                 }
             }
-            (0, _) if language == "en-US" => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEJEgcKBWVuLVVT4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwEUCgdSBWVuLVVTKAHAAgHIAgGgAwE="),
+            (0, _) if language == Some("en-US") => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEJEgcKBWVuLVVT4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwEUCgdSBWVuLVVTKAHAAgHIAgGgAwE="),
             (0, _) => assert_eq!(payload, "ChVpbnRlbGxpZ2VudC1kaWN0YXRpb24QAMKIjwEGEgQKAmVu4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwERCgRSAmVuKAHAAgHIAgGgAwE="),
             (_, Reply::Recording(..)) => assert!(!payload.is_empty()),
             (1, _) => assert_eq!(payload, "6o6PAQcKBWF1ZGlv"),
@@ -256,7 +258,7 @@ async fn fixture(
                 request.headers()[ACCEPT_ENCODING],
                 "gzip, deflate, br, zstd"
             );
-            assert_eq!(request.headers()[ACCEPT_LANGUAGE], language);
+            assert_eq!(request.headers().get(ACCEPT_LANGUAGE).map(|header| header.to_str().unwrap()), language);
             if request.method() == reqwest::Method::OPTIONS {
                 assert!(opening);
                 let previous = requests.preflights.fetch_add(1, Ordering::SeqCst);
@@ -342,7 +344,7 @@ async fn offers_http2_only_for_speech_requests() {
         let request = async {
             if expect_http2 {
                 let _ = provider
-                    .request(ChannelRequest::Preflight, "en")
+                    .request(ChannelRequest::Preflight, Some("en"))
                     .send()
                     .await;
             } else {
@@ -395,7 +397,7 @@ async fn skips_opening_when_short_smart_encoding_fails_during_preflight() {
     let transcription = provider.transcribe(Recording {
         audio: silent_webm(1).await,
         model: MODEL_SMART.into(),
-        language: "en".to_owned(),
+        language: Some("en".to_owned()),
     });
     let outcome = ENCODING
         .scope((requests.clone(), Failure::Unavailable), transcription)
@@ -417,7 +419,7 @@ async fn closes_short_smart_channel_when_concurrent_encoding_fails_or_stalls() {
         let transcription = provider.transcribe(Recording {
             audio: silent_webm(60).await,
             model: MODEL_SMART.into(),
-            language: "en".to_owned(),
+            language: Some("en".to_owned()),
         });
         let outcome = tokio::time::timeout(
             Duration::from_secs(125),
@@ -463,7 +465,7 @@ async fn returns_short_smart_text_before_termination_replies() {
     let recording = Recording {
         audio: silent_webm(1).await,
         model: MODEL_SMART.into(),
-        language: "tr".to_owned(),
+        language: Some("tr".to_owned()),
     };
     let transcription = provider.transcribe_with(recording, TranscriptionMode::Streaming(updates));
     let consumer = async {
@@ -562,7 +564,8 @@ async fn terminates_pending_session_when_stream_consumer_disconnects() {
 }
 
 async fn assert_disconnect_terminates_session(model: Option<&str>, seconds: usize, direct: bool) {
-    let (provider, requests) = fixture(FINALS_DELAYED, None, "en").await;
+    let language = (direct || model.is_some()).then_some("en");
+    let (provider, requests) = fixture(FINALS_DELAYED, None, language).await;
     let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
     let audio = silent_webm(seconds).await;
     let mode = TranscriptionMode::Streaming(updates);
@@ -571,7 +574,7 @@ async fn assert_disconnect_terminates_session(model: Option<&str>, seconds: usiz
             let recording = Recording {
                 audio,
                 model: model.unwrap_or(MODEL_SMART).into(),
-                language: "en".into(),
+                language: Some("en".into()),
             };
             provider.transcribe_with(recording, mode).await
         } else {
@@ -724,7 +727,7 @@ async fn assert_single_session(
         .transcribe(Recording {
             audio,
             model: model.into(),
-            language: "en".to_owned(),
+            language: Some("en".to_owned()),
         })
         .await
         .unwrap();
@@ -752,7 +755,7 @@ async fn assert_single_session(
 #[tokio::test]
 async fn sends_short_recordings_without_pacing_on_every_model() {
     for (model, recognizer) in [
-        (MODEL_SMART, "beyond-a2a-recognizer"),
+        (MODEL_SMART, RECOGNIZER_SMART),
         (MODEL_NATURAL, RECOGNIZER_NATURAL),
         (MODEL_DETAILED, "recognizer"),
     ] {
@@ -780,7 +783,7 @@ fn switches_to_model_upload_settings_only_after_one_minute() {
 
 #[tokio::test]
 async fn transcribes_three_minutes_in_one_smart_session() {
-    assert_single_session(MODEL_SMART, "beyond-a2a-recognizer", 180, 24_000, 30).await;
+    assert_single_session(MODEL_SMART, RECOGNIZER_SMART, 180, 24_000, 30).await;
 }
 
 #[tokio::test]
@@ -799,7 +802,7 @@ async fn joins_sessions_after_three_minutes_for_every_model() {
     let first_silent_cut = Duration::from_millis(175_025);
     let tail_duration = Duration::from_secs(181) - first_silent_cut;
     for (model, recognizer, delay, tail_upload) in [
-        (MODEL_SMART, "beyond-a2a-recognizer", 30, tail_duration / 6),
+        (MODEL_SMART, RECOGNIZER_SMART, 30, tail_duration / 6),
         (MODEL_NATURAL, RECOGNIZER_NATURAL, 45, tail_duration / 4),
         (MODEL_DETAILED, "recognizer", 0, Duration::ZERO),
     ] {
@@ -809,7 +812,7 @@ async fn joins_sessions_after_three_minutes_for_every_model() {
             .transcribe(Recording {
                 audio: audio.clone(),
                 model: model.into(),
-                language: "en".to_owned(),
+                language: Some("en".to_owned()),
             })
             .await
             .unwrap();
@@ -827,30 +830,56 @@ async fn joins_sessions_after_three_minutes_for_every_model() {
 }
 
 #[tokio::test]
-async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
+async fn sends_smart_only_the_language_from_the_request_or_model_suffix() {
     let audio = silent_webm(1).await;
-    for (model, recognizer, word_parts) in [
-        (None, "beyond-a2a-recognizer", None),
-        (Some("gemini-smart-en"), "beyond-a2a-recognizer", None),
-        (Some("gemini-natural"), RECOGNIZER_NATURAL, None),
+    for (model, hint, expected) in [
+        (MODEL_SMART, None, None),
+        ("unknown", None, None),
+        ("gemini-smart-fr", None, Some("fr")),
+        ("gemini-smart-fr", Some("es"), Some("es")),
+    ] {
+        let reply = Reply::Recording(RECOGNIZER_SMART, Duration::ZERO);
+        let (provider, requests) = fixture(reply, None, expected).await;
+        let dictation = Dictation::new(provider)
+            .unwrap()
+            .with_language(parse_language("tr").unwrap());
+        let language = hint.map(|code| parse_language(code).unwrap());
+        let transcript = dictation
+            .transcribe(audio.clone(), Some(model), language)
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, "First part.");
+        requests.wait_for_termination().await;
+        requests.assert_complete();
+    }
+}
+
+#[tokio::test]
+async fn uses_the_recognizer_language_and_word_parts_for_each_gemini_model() {
+    let audio = silent_webm(1).await;
+    for (model, recognizer, language, word_parts) in [
+        (None, RECOGNIZER_SMART, None, None),
+        (Some("gemini-smart-en"), RECOGNIZER_SMART, Some("en"), None),
+        (Some("gemini-natural"), RECOGNIZER_NATURAL, Some("tr"), None),
         (
             Some("gemini-detailed"),
             "recognizer",
+            Some("tr"),
             Some(vec!["▁first".to_owned(), "▁part".to_owned()]),
         ),
     ] {
         let (provider, received) =
-            fixture(Reply::Recording(recognizer, Duration::ZERO), None, "en").await;
-        let dictation = Dictation::new(provider).unwrap();
+            fixture(Reply::Recording(recognizer, Duration::ZERO), None, language).await;
+        let dictation = Dictation::new(provider)
+            .unwrap()
+            .with_language(parse_language("tr").unwrap());
         let transcript = dictation
             .transcribe(audio.clone(), model, None)
             .await
             .unwrap();
         assert_eq!(transcript.text, "First part.");
         assert_eq!(transcript.word_parts, word_parts, "{model:?}");
-        if recognizer == "beyond-a2a-recognizer" {
-            received.wait_for_termination().await;
-        }
+        received.wait_for_termination().await;
         received.assert_complete();
     }
 }
@@ -863,7 +892,7 @@ impl Gemini {
         transcript: &mut Transcript,
         prepare_next: impl Future<Output = Result<T, Failure>>,
     ) -> Result<T, Failure> {
-        self.start_channel(language, None)
+        self.start_channel(Some(language), None)
             .await?
             .transcribe_clip(clip, transcript, prepare_next)
             .await

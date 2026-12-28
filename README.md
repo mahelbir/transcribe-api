@@ -68,7 +68,7 @@ Open `http://127.0.0.1:7718` to check the server without contacting a provider.
 |----------------------|--------------------------|--------------------------------------------------------------------------------------|
 | `PORT`               | `7718` in `.env.example` | Required local TCP port.                                                             |
 | `TRANSCRIBE_API_KEY` | None                     | Optional [API key](#api-key) shared by all clients.                                  |
-| `DICTATION_LANGUAGE` | `en`                     | Default language for transcription.                                                  |
+| `DICTATION_LANGUAGE` | `en`                     | Default language for models without automatic language detection.                    |
 | `GEMINI_COOKIE`      | None                     | Optional [Google session cookies](docs/providers/gemini.md#optional-google-session). |
 
 ### API Key
@@ -90,7 +90,9 @@ with both model IDs.
 
 Set `language` in your app or append a language code to the full model ID.
 For US English, add `-en-US` to `gemini-natural` to get `gemini-natural-en-US`.
-The server checks `language` first, then the suffix, then `DICTATION_LANGUAGE`.
+The server checks `language` first, then the suffix.
+If you omit both, models with automatic language detection receive no language
+hint. Other models use `DICTATION_LANGUAGE`.
 
 ## How to Update
 

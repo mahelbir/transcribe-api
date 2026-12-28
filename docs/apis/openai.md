@@ -43,9 +43,12 @@ For default and streaming requests, omit `model` or leave it blank to use the
 In both modes, the server logs a warning and uses the default model if
 your app sends an unknown model ID.
 
-Send one language hint (`language` or `languages[]`).
+You can send one language hint (`language` or `languages[]`).
 It overrides the [model's language suffix](../../README.md#language-selection).
 An invalid language suffix on a known model returns HTTP 400.
+
+For automatic detection, omit both the hint and the suffix.
+Models without this capability use `DICTATION_LANGUAGE` instead.
 
 ## Compatibility
 

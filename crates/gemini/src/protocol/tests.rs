@@ -89,9 +89,17 @@ fn rejects_missing_reversed_or_out_of_clip_times_only_for_segments() {
 }
 
 #[test]
+fn omits_both_language_fields_when_no_hint_is_given() {
+    assert_eq!(
+        settings("beyond-a2a-recognizer", None),
+        "ChViZXlvbmQtYTJhLXJlY29nbml6ZXIQAOKOjwEJFQAAekYYCyABgsePARgSEWJhcmQtd2ViLWZyb250ZW5kQgNXZWKi5o8BCygBwAIByAIBoAMB"
+    );
+}
+
+#[test]
 fn matches_the_english_request_and_audio_envelope() {
     assert_eq!(
-        settings("beyond-a2a-recognizer", "en"),
+        settings("beyond-a2a-recognizer", Some("en")),
         "ChViZXlvbmQtYTJhLXJlY29nbml6ZXIQAMKIjwEGEgQKAmVu4o6PAQkVAAB6RhgLIAGCx48BGBIRYmFyZC13ZWItZnJvbnRlbmRCA1dlYqLmjwERCgRSAmVuKAHAAgHIAgGgAwE="
     );
     assert_eq!(audio_chunk(b"audio"), "6o6PAQcKBWF1ZGlv");

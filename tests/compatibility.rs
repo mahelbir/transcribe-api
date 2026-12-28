@@ -25,7 +25,7 @@ impl Provider for SampleProvider {
     async fn transcribe(&self, recording: Recording) -> Result<Transcript, DictationError> {
         match recording.audio.as_ref() {
             AUDIO => Ok(Transcript {
-                text: format!("{} {}", recording.model, recording.language),
+                text: format!("{} {}", recording.model, recording.language.unwrap()),
                 word_parts: Some(vec!["söz".into()]),
                 ..Default::default()
             }),
@@ -52,7 +52,7 @@ impl Provider for SampleProvider {
         Ok(Transcript {
             text: "İlk söz.".into(),
             timing: Some(TranscriptTiming {
-                language: recording.language,
+                language: recording.language.unwrap(),
                 duration: 2.5,
                 segments: vec![TranscriptSegment {
                     start: 0.5,

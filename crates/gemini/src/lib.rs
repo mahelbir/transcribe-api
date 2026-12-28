@@ -224,13 +224,12 @@ impl Gemini {
         Ok(cached_key.insert(web_key).clone())
     }
 
-    fn request(&self, kind: ChannelRequest, language: &str) -> reqwest::RequestBuilder {
+    fn request(&self, kind: ChannelRequest, language: Option<&str>) -> reqwest::RequestBuilder {
         let terminate = kind == ChannelRequest::Terminate;
         let mut request = self
             .speech_client
             .request(kind.method(), &self.endpoint)
             .header(ACCEPT_ENCODING, "gzip, deflate, br, zstd")
-            .header(ACCEPT_LANGUAGE, language)
             .header("priority", if terminate { "u=4, i" } else { "u=1, i" })
             .header(ORIGIN, session::ORIGIN)
             .header(REFERER, format!("{}/", session::ORIGIN))
@@ -238,6 +237,9 @@ impl Gemini {
             .header("sec-fetch-mode", if terminate { "no-cors" } else { "cors" })
             .header("sec-fetch-site", self.session.fetch_site())
             .query(&[("VER", "8")]);
+        if let Some(language) = language {
+            request = request.header(ACCEPT_LANGUAGE, language);
+        }
         if !terminate {
             request = request.query(&[("t", "1")]);
         }
@@ -269,7 +271,7 @@ impl Gemini {
 
     async fn open_channel<'a>(
         &'a self,
-        language: &'a str,
+        language: Option<&'a str>,
         opening_started: Option<&AtomicBool>,
     ) -> Result<Channel<'a>, Failure> {
         let web_key = self.load_web_key().await?;
@@ -357,7 +359,7 @@ impl Gemini {
 
     async fn start_channel<'a>(
         &'a self,
-        language: &'a str,
+        language: Option<&'a str>,
         opening_started: Option<&AtomicBool>,
     ) -> Result<ActiveChannel<'a>, Failure> {
         let deadline = Instant::now() + CHANNEL_TIMEOUT;
@@ -444,7 +446,7 @@ impl ActiveChannel<'_> {
 
 struct Channel<'a> {
     provider: &'a Gemini,
-    language: &'a str,
+    language: Option<&'a str>,
     session: String,
     id: String,
 }
@@ -561,6 +563,7 @@ impl Provider for Gemini {
     const ID: &'static str = "gemini";
     const MODEL_DEFAULT: &'static str = MODEL_SMART;
     const MODELS_ADDITIONAL: &'static [&'static str] = &[MODEL_NATURAL, MODEL_DETAILED];
+    const MODELS_LANGUAGE_AUTOMATIC: &'static [&'static str] = &[MODEL_SMART];
 
     async fn transcribe(&self, recording: Recording) -> Result<Transcript, Failure> {
         self.transcribe_with(recording, TranscriptionMode::Standard)
@@ -601,10 +604,10 @@ impl Gemini {
         &self,
         audio: RecordingAudio,
         model: &str,
-        language: String,
+        language: Option<String>,
         mode: TranscriptionMode,
     ) -> Result<Transcript, Failure> {
-        let work = self.transcribe_connected(audio, model, language, &mode);
+        let work = self.transcribe_connected(audio, model, language.as_deref(), &mode);
         while_connected(mode.updates(), work).await
     }
 
@@ -612,7 +615,7 @@ impl Gemini {
         &self,
         audio: RecordingAudio,
         model: &str,
-        language: String,
+        language: Option<&str>,
         mode: &TranscriptionMode,
     ) -> Result<Transcript, Failure> {
         if mode.requires_segments() && model != MODEL_DETAILED {
@@ -629,11 +632,15 @@ impl Gemini {
         let seconds = |bytes: u64| bytes as f64 / audio::BYTES_PER_SECOND as f64;
         let mut transcript = Transcript {
             word_parts: word_parts.filter(|_| matches!(mode, TranscriptionMode::Standard)),
-            timing: mode.requires_segments().then(|| TranscriptTiming {
-                duration: seconds(pcm.pcm_bytes()),
-                language: language.clone(),
-                segments: Vec::new(),
-            }),
+            timing: if mode.requires_segments() {
+                Some(TranscriptTiming {
+                    duration: seconds(pcm.pcm_bytes()),
+                    language: language.ok_or(Failure::UnsupportedMode)?.to_owned(),
+                    segments: Vec::new(),
+                })
+            } else {
+                None
+            },
             ..Transcript::default()
         };
         let upload = upload.for_recording(pcm.pcm_bytes());
@@ -647,7 +654,7 @@ impl Gemini {
         let (mut next, mut first_channel) = if short_smart {
             let preparation = async {
                 let opening_started = AtomicBool::new(false);
-                let opening = self.start_channel(&language, Some(&opening_started));
+                let opening = self.start_channel(language, Some(&opening_started));
                 tokio::pin!(opening, prepare_first);
                 tokio::select! {
                     biased;
@@ -686,7 +693,7 @@ impl Gemini {
             };
             let channel = match first_channel.take() {
                 Some(channel) => channel,
-                None => self.start_channel(&language, None).await?,
+                None => self.start_channel(language, None).await?,
             };
             next = channel
                 .transcribe_clip(clip, &mut transcript, pcm.next_webm(CLIP_SECONDS))

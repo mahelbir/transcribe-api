@@ -282,7 +282,7 @@ async fn forwards_a_rewound_file_with_options_sent_after_the_audio() {
             recording: Recording<std::fs::File>,
             mode: TranscriptionMode,
         ) -> Result<Transcript, DictationError> {
-            assert_eq!(recording.language, "tr");
+            assert_eq!(recording.language.as_deref(), Some("tr"));
             let mut file = tokio::fs::File::from_std(recording.audio);
             let mut sample = [0; 6];
             file.read_exact(&mut sample).await.unwrap();
@@ -568,7 +568,7 @@ impl Provider for DetailedProvider {
         recording: Recording,
         mode: TranscriptionMode,
     ) -> Result<Transcript, DictationError> {
-        let language = recording.language.clone();
+        let language = recording.language.clone().unwrap();
         let mut transcript = self.transcribe(recording).await?;
         if matches!(mode, TranscriptionMode::Segments) {
             transcript.timing = Some(TranscriptTiming {

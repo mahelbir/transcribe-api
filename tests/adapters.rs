@@ -43,7 +43,7 @@ impl Provider for TimedProvider {
             text: "Bugün.".into(),
             timing: Some(TranscriptTiming {
                 duration: 2.0,
-                language: recording.language,
+                language: recording.language.unwrap(),
                 segments: vec![TranscriptSegment {
                     start: 0.25,
                     end: 1.5,
@@ -126,7 +126,7 @@ async fn releases_the_upload_before_calling_a_byte_based_provider() {
         .transcribe_file(
             Recording {
                 audio: file,
-                language: "en".into(),
+                language: Some("en".into()),
                 model: FileObserver::MODEL_DEFAULT.into(),
             },
             TranscriptionMode::Standard,
@@ -292,11 +292,11 @@ impl Provider for OtherProvider {
         }
         let text = match (
             recording.model.as_str(),
-            recording.language.as_str(),
+            recording.language.as_deref(),
             recording.audio.as_ref(),
         ) {
-            (Self::MODEL_DEFAULT, "en", b"sample") => "Tomorrow.",
-            ("other-provider-natural", "en-US", b"sample") => "Today, sorry, tomorrow.",
+            (Self::MODEL_DEFAULT, Some("en"), b"sample") => "Tomorrow.",
+            ("other-provider-natural", Some("en-US"), b"sample") => "Today, sorry, tomorrow.",
             _ => return Err(DictationError::InvalidAudio),
         };
         Ok(Transcript {
@@ -721,7 +721,7 @@ impl Provider for EchoProvider {
 
     async fn transcribe(&self, recording: Recording) -> Result<Transcript, DictationError> {
         Ok(Transcript {
-            text: format!("{} {}", recording.model, recording.language),
+            text: format!("{} {}", recording.model, recording.language.unwrap()),
             word_parts: Some(vec!["part".to_owned()]),
             ..Default::default()
         })

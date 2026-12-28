@@ -22,11 +22,15 @@ fn field(tag: u32, payload: &[u8]) -> Vec<u8> {
     encoded
 }
 
-pub fn settings(recognizer: &str, language: &str) -> String {
+pub fn settings(recognizer: &str, language: Option<&str>) -> String {
     let mut request = field(1, recognizer.as_bytes());
     uint32::encode(2, &0, &mut request);
-    let locale = field(2, &field(1, language.as_bytes()));
-    bytes::encode(293000, &locale, &mut request);
+    let mut speech = Vec::new();
+    if let Some(language) = language {
+        let locale = field(2, &field(1, language.as_bytes()));
+        bytes::encode(293000, &locale, &mut request);
+        speech = field(1, &field(10, language.as_bytes()));
+    }
 
     let mut audio = Vec::new();
     float::encode(2, &(SAMPLE_RATE as f32), &mut audio);
@@ -38,7 +42,6 @@ pub fn settings(recognizer: &str, language: &str) -> String {
     client.extend(field(8, b"Web"));
     bytes::encode(294000, &client, &mut request);
 
-    let mut speech = field(1, &field(10, language.as_bytes()));
     for tag in [5, 40, 41, 52] {
         uint32::encode(tag, &1, &mut speech);
     }
