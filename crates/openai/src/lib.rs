@@ -3,39 +3,54 @@ use std::sync::Arc;
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
-    http::HeaderName,
+    http::{HeaderName, Method, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use tower_http::cors::{Any, CorsLayer};
 
 mod error;
 mod request;
 mod stream;
+#[cfg(test)]
+mod tests;
 
 use error::Failure;
 use request::{ResponseFormat, TranscriptionRequest};
 use transcribe_core::{Dictation, DictationError, TranscriptionMode};
 
 pub const BASE_PATH: &str = "/openai/v1";
-pub const IGNORED_PARAMETERS: HeaderName = HeaderName::from_static("x-ignored-parameters");
+const IGNORED_PARAMETERS: HeaderName = HeaderName::from_static("x-ignored-parameters");
 const MODELS_PATH: &str = "/models";
 const TRANSCRIPTIONS_PATH: &str = "/audio/transcriptions";
 
-pub fn router() -> Router<Arc<Dictation>> {
-    router_with_shutdown(CancellationToken::new())
+pub fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .expose_headers([IGNORED_PARAMETERS])
+        .allow_methods([Method::GET, Method::HEAD, Method::POST])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
 }
 
-pub fn router_with_shutdown(shutdown: CancellationToken) -> Router<Arc<Dictation>> {
-    let routes = Router::new()
+pub fn unauthorized() -> Response {
+    Json(json!({"error": {
+        "message": "Set your app's API key to match TRANSCRIBE_API_KEY on the server.",
+        "type": "authentication_error",
+        "code": "invalid_api_key"
+    }}))
+    .into_response()
+}
+
+pub fn routes(shutdown: CancellationToken) -> Router<Arc<Dictation>> {
+    Router::new()
         .route(MODELS_PATH, get(list_models))
         .route(
             TRANSCRIPTIONS_PATH,
             post(transcribe).layer(Extension(shutdown)),
         )
-        .layer(DefaultBodyLimit::disable());
-    Router::new().nest(BASE_PATH, routes)
+        .layer(DefaultBodyLimit::disable())
 }
 
 async fn list_models(State(dictation): State<Arc<Dictation>>) -> Json<Value> {
@@ -83,7 +98,13 @@ async fn transcription_response(
             request.language,
             mode,
         )
-        .await?;
+        .await
+        .map_err(|error| match (error, &request.format) {
+            (DictationError::UnsupportedMode, ResponseFormat::VerboseJson) => {
+                Failure::invalid("model", "Choose a model that supports segment timestamps.")
+            }
+            _ => Failure::from(error),
+        })?;
     if request.format == ResponseFormat::Text {
         return Ok(transcript.text.into_response());
     }

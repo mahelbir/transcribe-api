@@ -1,5 +1,6 @@
 mod protocol;
 mod session;
+pub mod settings;
 
 #[cfg(test)]
 mod tests;
@@ -369,7 +370,8 @@ impl Gemini {
             channel,
             deadline,
             next_rid: UPLOAD_RID_FIRST,
-            termination_runtime: opening_started.map(|_| Handle::current()),
+            termination_runtime: Some(Handle::current()),
+            wait_for_termination: opening_started.is_none(),
         })
     }
 }
@@ -379,6 +381,7 @@ struct ActiveChannel<'a> {
     deadline: Instant,
     next_rid: usize,
     termination_runtime: Option<Handle>,
+    wait_for_termination: bool,
 }
 
 impl Drop for ActiveChannel<'_> {
@@ -398,7 +401,7 @@ impl ActiveChannel<'_> {
     ) -> Result<T, Failure> {
         let channel = &self.channel;
         let mut prepare_next = Box::pin(prepare_next);
-        let exchange = while_connected(clip.updates, async {
+        let exchange = async {
             let transfer = async {
                 tokio::try_join!(
                     biased;
@@ -418,19 +421,23 @@ impl ActiveChannel<'_> {
                     Ok(Some(prepared))
                 }
             }
-        });
+        };
         let transfer = timeout_at(self.deadline, exchange).await;
+        let termination = self
+            .termination_runtime
+            .take()
+            .unwrap()
+            .spawn(channel.terminate(self.next_rid));
         let finish_preparation = async move {
             match transfer.map_err(|_| Failure::Timeout)?? {
                 Some(prepared) => Ok(prepared),
-                None => while_connected(clip.updates, prepare_next).await,
+                None => prepare_next.await,
             }
         };
-        if self.termination_runtime.is_some() {
+        if !self.wait_for_termination {
             return finish_preparation.await;
         }
-        let termination = channel.terminate(self.next_rid);
-        let (prepared, ()) = tokio::join!(biased; finish_preparation, termination);
+        let (prepared, _) = tokio::join!(biased; finish_preparation, termination);
         prepared
     }
 }
@@ -567,7 +574,7 @@ impl Provider for Gemini {
     ) -> Result<Transcript, Failure> {
         self.transcribe_audio(
             RecordingAudio::Bytes(recording.audio),
-            recording.model,
+            &recording.model,
             recording.language,
             mode,
         )
@@ -581,7 +588,7 @@ impl Provider for Gemini {
     ) -> Result<Transcript, Failure> {
         self.transcribe_audio(
             RecordingAudio::File(recording.audio),
-            recording.model,
+            &recording.model,
             recording.language,
             mode,
         )
@@ -597,23 +604,32 @@ impl Gemini {
         language: String,
         mode: TranscriptionMode,
     ) -> Result<Transcript, Failure> {
-        let updates = match &mode {
-            TranscriptionMode::Standard => None,
-            TranscriptionMode::Streaming(updates) => Some(updates),
-            TranscriptionMode::Segments if model == MODEL_DETAILED => None,
-            TranscriptionMode::Segments => return Err(Failure::UnsupportedMode),
-        };
+        let work = self.transcribe_connected(audio, model, language, &mode);
+        while_connected(mode.updates(), work).await
+    }
+
+    async fn transcribe_connected(
+        &self,
+        audio: RecordingAudio,
+        model: &str,
+        language: String,
+        mode: &TranscriptionMode,
+    ) -> Result<Transcript, Failure> {
+        if mode.requires_segments() && model != MODEL_DETAILED {
+            return Err(Failure::UnsupportedMode);
+        }
+        let updates = mode.updates();
         let (recognizer, word_parts, upload) = match model {
             MODEL_SMART => ("beyond-a2a-recognizer", None, UploadSettings::SMART),
             MODEL_NATURAL => ("intelligent-dictation", None, UploadSettings::NATURAL),
             MODEL_DETAILED => ("recognizer", Some(Vec::new()), UploadSettings::DETAILED),
             _ => return Err(Failure::UnsupportedModel),
         };
-        let mut pcm = while_connected(updates, audio::decode_audio(audio)).await?;
+        let mut pcm = audio::decode_audio(audio).await?;
         let seconds = |bytes: u64| bytes as f64 / audio::BYTES_PER_SECOND as f64;
         let mut transcript = Transcript {
             word_parts: word_parts.filter(|_| matches!(mode, TranscriptionMode::Standard)),
-            timing: matches!(mode, TranscriptionMode::Segments).then(|| TranscriptTiming {
+            timing: mode.requires_segments().then(|| TranscriptTiming {
                 duration: seconds(pcm.pcm_bytes()),
                 language: language.clone(),
                 segments: Vec::new(),
@@ -629,7 +645,7 @@ impl Gemini {
             pcm.next_webm(CLIP_SECONDS).await
         };
         let (mut next, mut first_channel) = if short_smart {
-            let preparation = while_connected(updates, async {
+            let preparation = async {
                 let opening_started = AtomicBool::new(false);
                 let opening = self.start_channel(&language, Some(&opening_started));
                 tokio::pin!(opening, prepare_first);
@@ -649,13 +665,13 @@ impl Gemini {
                         Ok((prepare_first.await?, channel))
                     }
                 }
-            });
+            };
             let (first, channel) = timeout_at(Instant::now() + CHANNEL_TIMEOUT, preparation)
                 .await
                 .map_err(|_| Failure::Timeout)??;
             (first, Some(channel))
         } else {
-            (while_connected(updates, prepare_first).await?, None)
+            (prepare_first.await?, None)
         };
         while let Some((pcm_bytes, webm)) = next {
             let start = seconds(offset);
@@ -670,7 +686,7 @@ impl Gemini {
             };
             let channel = match first_channel.take() {
                 Some(channel) => channel,
-                None => while_connected(updates, self.start_channel(&language, None)).await?,
+                None => self.start_channel(&language, None).await?,
             };
             next = channel
                 .transcribe_clip(clip, &mut transcript, pcm.next_webm(CLIP_SECONDS))

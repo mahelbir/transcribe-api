@@ -16,7 +16,8 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::{io::AsyncReadExt, net::TcpListener, sync::Notify};
+use tokio::{net::TcpListener, sync::Notify};
+use transcribe_audio::fixtures::silent_webm;
 use transcribe_core::Dictation;
 
 const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
@@ -362,12 +363,6 @@ const FINALS_DELAYED: Reply = Reply::Finals(
     ),
 );
 
-async fn silence(seconds: usize) -> Bytes {
-    audio::encode_webm(tokio::io::repeat(0).take((seconds * audio::BYTES_PER_SECOND) as u64))
-        .await
-        .unwrap()
-}
-
 tokio::task_local! {
     static ENCODING: (Arc<ChannelRequests>, Failure);
 }
@@ -398,8 +393,8 @@ pub(super) async fn pause_encoding() -> Result<(), Failure> {
 async fn skips_opening_when_short_smart_encoding_fails_during_preflight() {
     let (provider, requests) = fixture(Reply::PreflightPaused, None, "en").await;
     let transcription = provider.transcribe(Recording {
-        audio: silence(1).await,
-        model: MODEL_SMART,
+        audio: silent_webm(1).await,
+        model: MODEL_SMART.into(),
         language: "en".to_owned(),
     });
     let outcome = ENCODING
@@ -420,8 +415,8 @@ async fn closes_short_smart_channel_when_concurrent_encoding_fails_or_stalls() {
     ] {
         let (provider, requests) = fixture(reply, None, "en").await;
         let transcription = provider.transcribe(Recording {
-            audio: silence(60).await,
-            model: MODEL_SMART,
+            audio: silent_webm(60).await,
+            model: MODEL_SMART.into(),
             language: "en".to_owned(),
         });
         let outcome = tokio::time::timeout(
@@ -466,8 +461,8 @@ async fn returns_short_smart_text_before_termination_replies() {
     let (provider, requests) = fixture(Reply::TerminationDelayed, None, "tr").await;
     let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
     let recording = Recording {
-        audio: silence(1).await,
-        model: MODEL_SMART,
+        audio: silent_webm(1).await,
+        model: MODEL_SMART.into(),
         language: "tr".to_owned(),
     };
     let transcription = provider.transcribe_with(recording, TranscriptionMode::Streaming(updates));
@@ -529,7 +524,7 @@ async fn streams_only_new_finals_before_the_next_reply_across_sessions() {
     let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
     let dictation = Dictation::new(provider).unwrap();
     let transcription = dictation.transcribe_with(
-        silence(181).await,
+        silent_webm(181).await,
         Some("gemini-detailed-tr"),
         None,
         TranscriptionMode::Streaming(updates),
@@ -559,15 +554,33 @@ async fn streams_only_new_finals_before_the_next_reply_across_sessions() {
 
 #[tokio::test]
 async fn terminates_pending_session_when_stream_consumer_disconnects() {
+    for (model, seconds) in [(None, 1), (Some(MODEL_DETAILED), 61)] {
+        for direct in [false, true] {
+            assert_disconnect_terminates_session(model, seconds, direct).await;
+        }
+    }
+}
+
+async fn assert_disconnect_terminates_session(model: Option<&str>, seconds: usize, direct: bool) {
     let (provider, requests) = fixture(FINALS_DELAYED, None, "en").await;
     let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
-    let dictation = Dictation::new(provider).unwrap();
-    let transcription = dictation.transcribe_with(
-        silence(1).await,
-        None,
-        None,
-        TranscriptionMode::Streaming(updates),
-    );
+    let audio = silent_webm(seconds).await;
+    let mode = TranscriptionMode::Streaming(updates);
+    let transcription = async {
+        if direct {
+            let recording = Recording {
+                audio,
+                model: model.unwrap_or(MODEL_SMART).into(),
+                language: "en".into(),
+            };
+            provider.transcribe_with(recording, mode).await
+        } else {
+            Dictation::new(provider)
+                .unwrap()
+                .transcribe_with(audio, model, None, mode)
+                .await
+        }
+    };
     let disconnect = async move {
         assert_eq!(deltas.recv().await.as_deref(), Some("Bugün"));
         drop(deltas);
@@ -579,6 +592,37 @@ async fn terminates_pending_session_when_stream_consumer_disconnects() {
     .unwrap();
     assert!(transcript.is_err());
     requests.wait_for_termination().await;
+    requests.assert_complete();
+}
+
+#[tokio::test]
+async fn streams_text_before_the_final_segment_times_arrive() {
+    let (provider, requests) = fixture(FINALS_DELAYED, None, "tr").await;
+    let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
+    let dictation = Dictation::new(provider).unwrap();
+    let transcription = dictation.transcribe_with(
+        silent_webm(1).await,
+        Some("gemini-detailed-tr"),
+        None,
+        TranscriptionMode::StreamingSegments(updates),
+    );
+    let consumer = async {
+        assert_eq!(deltas.recv().await.as_deref(), Some("Bugün"));
+        requests.release_reply.notify_one();
+        assert_eq!(deltas.recv().await.as_deref(), Some(" güzel."));
+        assert!(deltas.recv().await.is_none());
+    };
+    let (transcript, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(transcription, consumer)
+    })
+    .await
+    .unwrap();
+    let transcript = transcript.unwrap();
+    assert_eq!(transcript.text, "Bugün güzel.");
+    let timing = transcript.timing.unwrap();
+    assert_eq!(timing.segments.len(), 2);
+    assert_eq!(timing.segments[0].end, 0.35);
+    assert_eq!(timing.segments[1].start, 0.45);
     requests.assert_complete();
 }
 
@@ -640,7 +684,7 @@ async fn offsets_detailed_finals_by_the_actual_silence_cut() {
     let transcript = Dictation::new(provider)
         .unwrap()
         .transcribe_with(
-            silence(181).await,
+            silent_webm(181).await,
             Some("gemini-detailed-tr-TR"),
             None,
             TranscriptionMode::Segments,
@@ -672,14 +716,14 @@ async fn assert_single_session(
     chunk_bytes: usize,
     upload_seconds: u64,
 ) {
-    let audio = silence(seconds).await;
+    let audio = silent_webm(seconds).await;
     let webm_bytes = audio.len();
     let delay = Duration::from_secs(upload_seconds.saturating_sub(1));
     let (provider, received) = fixture(Reply::Recording(recognizer, delay), None, "en").await;
     let transcript = provider
         .transcribe(Recording {
             audio,
-            model,
+            model: model.into(),
             language: "en".to_owned(),
         })
         .await
@@ -751,7 +795,7 @@ async fn transcribes_three_minutes_in_one_detailed_session() {
 
 #[tokio::test]
 async fn joins_sessions_after_three_minutes_for_every_model() {
-    let audio = silence(181).await;
+    let audio = silent_webm(181).await;
     let first_silent_cut = Duration::from_millis(175_025);
     let tail_duration = Duration::from_secs(181) - first_silent_cut;
     for (model, recognizer, delay, tail_upload) in [
@@ -764,7 +808,7 @@ async fn joins_sessions_after_three_minutes_for_every_model() {
         let transcript = provider
             .transcribe(Recording {
                 audio: audio.clone(),
-                model,
+                model: model.into(),
                 language: "en".to_owned(),
             })
             .await
@@ -784,7 +828,7 @@ async fn joins_sessions_after_three_minutes_for_every_model() {
 
 #[tokio::test]
 async fn uses_the_recognizer_and_word_parts_for_each_gemini_model() {
-    let audio = silence(1).await;
+    let audio = silent_webm(1).await;
     for (model, recognizer, word_parts) in [
         (None, "beyond-a2a-recognizer", None),
         (Some("gemini-smart-en"), "beyond-a2a-recognizer", None),

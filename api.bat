@@ -62,17 +62,20 @@ set "should_restart=1"
 :check_tools
 rustc --version >nul 2>&1 || goto rust_missing
 cargo --version >nul 2>&1 || goto rust_missing
-ffmpeg -hide_banner -protocols 2>nul | findstr /r /x /c:" *fd *" >nul
-if errorlevel 1 goto ffmpeg_missing
-ffmpeg -hide_banner -encoders 2>nul | findstr /c:" libopus " >nul
-if errorlevel 1 goto ffmpeg_missing
-if not defined should_restart goto build_local
+set "build_dir=target"
+if defined should_restart set "build_dir=target\restart"
+cargo build --release --locked --target-dir "%build_dir%" --bin transcribe-api || goto finish
+if not defined should_restart goto start_local
+set "replacement_path=%build_dir%\release\transcribe-api.exe"
+"%replacement_path%" --check-setup || goto finish
 call :stop_local
-if "%errorlevel%"=="2" goto build_local
+if "%errorlevel%"=="2" goto replace_local
 if errorlevel 1 goto finish
 
-:build_local
-cargo build --release --locked --target-dir target || goto finish
+:replace_local
+move /y "%replacement_path%" "%server_path%" >nul || goto finish
+
+:start_local
 if "%launch_mode%"=="background" goto start_background
 "%server_path%" || goto finish
 goto success
@@ -145,10 +148,6 @@ exit /b 1
 
 :rust_missing
 echo Install Rust and Cargo from https://rustup.rs/ and reopen the terminal. 1>&2
-goto finish
-
-:ffmpeg_missing
-echo Install FFmpeg with fd and libopus from https://ffmpeg.org/download.html 1>&2
 goto finish
 
 :usage

@@ -41,6 +41,26 @@ fn create_ffmpeg_command() -> Command {
     ffmpeg
 }
 
+pub async fn check_ffmpeg() -> Result<(), &'static str> {
+    for (listing, column, required) in [("-protocols", 0, "fd"), ("-encoders", 1, "libopus")] {
+        let supported = create_ffmpeg_command()
+            .args(["-hide_banner", listing])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.split_ascii_whitespace().nth(column) == Some(required))
+            });
+        if !supported {
+            return Err("Install FFmpeg with fd and libopus from https://ffmpeg.org/download.html");
+        }
+    }
+    Ok(())
+}
+
 fn start_conversion(source: Stdio, input: &[&str], output: &[&str]) -> Result<Child, Failure> {
     let mut ffmpeg = create_ffmpeg_command();
     ffmpeg
@@ -120,15 +140,18 @@ impl DecodedAudio {
         &mut self,
         clip_seconds: u64,
     ) -> Result<Option<Take<&mut tokio::fs::File>>, Failure> {
+        const SEARCH_BYTES: usize = 5 * BYTES_PER_SECOND;
+        if clip_seconds == 0 {
+            return Err(CONFIG_ERROR);
+        }
         if self.offset == self.bytes {
             return Ok(None);
         }
-        let clip_bytes = clip_seconds * BYTES_PER_SECOND as u64;
+        let clip_bytes = clip_seconds.saturating_mul(BYTES_PER_SECOND as u64);
         let remaining = self.bytes - self.offset;
-        let length = if remaining <= clip_bytes {
-            remaining
+        let length = if remaining <= clip_bytes || clip_bytes <= SEARCH_BYTES as u64 {
+            remaining.min(clip_bytes)
         } else {
-            const SEARCH_BYTES: usize = 5 * BYTES_PER_SECOND;
             let search_start = clip_bytes - SEARCH_BYTES as u64;
             let mut samples = vec![0; SEARCH_BYTES];
             self.file
@@ -169,7 +192,7 @@ fn find_quietest_cut(samples: &[u8]) -> usize {
     quietest * WINDOW + WINDOW / 2
 }
 
-pub async fn encode_webm(mut pcm: Take<impl AsyncRead + Unpin>) -> Result<Bytes, Failure> {
+async fn encode_webm(mut pcm: Take<impl AsyncRead + Unpin>) -> Result<Bytes, Failure> {
     let mut encoder = start_conversion(
         Stdio::piped(),
         &["-f", "s16le", "-ar", &SAMPLE_RATE.to_string(), "-ac", "1"],

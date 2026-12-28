@@ -146,15 +146,9 @@ start_local() {
     fail "Install Rust and Cargo from https://rustup.rs/ and reopen the terminal."
   fi
 
-  if ! ffmpeg -hide_banner -protocols 2>/dev/null |
-      grep -E '^[[:space:]]*fd[[:space:]]*$' >/dev/null ||
-      ! ffmpeg -hide_banner -encoders 2>/dev/null |
-      grep -w libopus >/dev/null; then
-    fail "Install FFmpeg with fd and libopus from https://ffmpeg.org/download.html"
-  fi
-
-  cargo build --release --locked --target-dir target
+  cargo build --release --locked --target-dir target --bin transcribe-api
   if (( should_restart )); then
+    "$server_path" --check-setup
     stop_local_server || true
   fi
   if [[ "$1" == background ]]; then

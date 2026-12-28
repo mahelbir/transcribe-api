@@ -62,6 +62,20 @@ async fn splits_near_a_pause_without_losing_or_repeating_samples() {
 }
 
 #[tokio::test]
+async fn rejects_zero_then_cuts_short_clips_exactly_and_returns_the_remainder() {
+    let mut decoded = decode_audio(RecordingAudio::Bytes(silent_flac(8).await))
+        .await
+        .unwrap();
+    assert_eq!(decoded.next_webm(0).await, Err(Failure::Unavailable));
+    for (clip_seconds, pcm_bytes) in [(1, 32_000), (5, 160_000), (u64::MAX, 64_000)] {
+        let (length, webm) = decoded.next_webm(clip_seconds).await.unwrap().unwrap();
+        assert_eq!(length, pcm_bytes);
+        assert!(!webm.is_empty());
+    }
+    assert!(decoded.next_webm(1).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn reads_exactly_three_minutes_as_one_clip() {
     let mut decoded = decode_audio(RecordingAudio::Bytes(silent_flac(180).await))
         .await

@@ -1,4 +1,11 @@
-use super::{Bytes, create_ffmpeg_command};
+use super::{BYTES_PER_SECOND, Bytes, create_ffmpeg_command, encode_webm};
+use tokio::io::AsyncReadExt;
+
+pub async fn silent_webm(seconds: usize) -> Bytes {
+    encode_webm(tokio::io::repeat(0).take((seconds * BYTES_PER_SECOND) as u64))
+        .await
+        .unwrap()
+}
 
 pub async fn silent_flac(seconds: usize) -> Bytes {
     let encoded = create_ffmpeg_command()

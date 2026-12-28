@@ -87,8 +87,12 @@ async fn reports_only_ignored_names_to_web_clients() {
             .unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(
-            response.headers()["access-control-expose-headers"],
-            "x-ignored-parameters"
+            response
+                .headers()
+                .get_all("access-control-expose-headers")
+                .iter()
+                .collect::<Vec<_>>(),
+            ["x-ignored-parameters"]
         );
         assert_eq!(
             response.headers()["x-ignored-parameters"],
@@ -134,9 +138,64 @@ async fn allows_browser_preflights_without_sending_the_api_key() {
 }
 
 #[tokio::test]
+async fn protects_unknown_paths_and_allows_preflight_for_the_only_format() {
+    let base = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
+    let client = Client::new();
+    for path in [
+        "/openai/v1",
+        "/openai/v1/",
+        "/openai/v1/health",
+        "/openai/v1//models",
+        "/other",
+    ] {
+        let endpoint = format!("{base}{path}");
+        let response = client.get(&endpoint).send().await.unwrap();
+        assert_eq!(response.status(), 401, "{path}");
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_api_key");
+        let authorized = client
+            .get(&endpoint)
+            .bearer_auth(TRANSCRIBE_API_KEY)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authorized.status(), 404);
+        let preflight = client
+            .request(Method::OPTIONS, &endpoint)
+            .header("origin", "null")
+            .header("access-control-request-method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), 200);
+        assert_eq!(
+            preflight.headers()["access-control-allow-methods"],
+            "GET,HEAD,POST"
+        );
+    }
+}
+
+#[tokio::test]
 async fn keeps_health_keyless_when_api_authentication_is_enabled() {
     let health = serve_with_api_key(Some(TRANSCRIBE_API_KEY)).await;
     let client = Client::new();
+    let preflight = client
+        .request(Method::OPTIONS, &health)
+        .header("origin", "null")
+        .header("access-control-request-method", "GET")
+        .header(
+            "access-control-request-headers",
+            "authorization,content-type",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), 200);
+    assert_eq!(
+        preflight.headers()["access-control-allow-headers"],
+        "authorization,content-type"
+    );
     let response = client
         .get(&health)
         .header("host", "api.example.org")
@@ -327,6 +386,7 @@ async fn shuts_down_while_waiting_for_an_upload() {
     let mut server = Command::new(env!("CARGO_BIN_EXE_transcribe-api"))
         .current_dir(directory.path())
         .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
         .arg("--port")
         .arg(port.to_string())
         .stdout(Stdio::piped())
@@ -593,7 +653,18 @@ impl Provider for StreamProvider {
         if recording.audio == "early failure" {
             return Err(DictationError::Upstream);
         }
+        if recording.audio == "unauthenticated" {
+            return Err(DictationError::Authentication);
+        }
+        if recording.audio == "unsupported" {
+            return Err(DictationError::UnsupportedMode);
+        }
         updates.send("Gün".into()).await.unwrap();
+        if recording.audio == "retained sender" {
+            let retained = updates.clone();
+            tokio::spawn(async move { retained.closed().await });
+            self.finish.notify_one();
+        }
         if recording.audio == "failure" {
             return Err(DictationError::Upstream);
         }
@@ -633,6 +704,40 @@ fn stream_events(body: &str) -> Vec<Value> {
     body.split_terminator("\n\n")
         .map(|event| serde_json::from_str(event.strip_prefix("data: ").unwrap()).unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn describes_stream_errors_without_assuming_segments_or_provider_sessions() {
+    for (sample, http_status, message) in [
+        (
+            "unauthenticated",
+            502,
+            "Check the speech provider credentials.",
+        ),
+        (
+            "unsupported",
+            400,
+            "Choose a model that supports streaming.",
+        ),
+    ] {
+        let response = upload_stream(StreamProvider::default(), sample).await;
+        assert_eq!(response.status(), http_status);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["message"], message);
+    }
+}
+
+#[tokio::test]
+async fn drains_queued_deltas_and_finishes_while_a_sender_is_still_alive() {
+    let response = upload_stream(StreamProvider::default(), "retained sender").await;
+    assert_eq!(
+        stream_events(&response.text().await.unwrap()),
+        [
+            json!({"type":"transcript.text.delta","delta":"Gün"}),
+            json!({"type":"transcript.text.delta","delta":"aydın"}),
+            json!({"type":"transcript.text.done","text":"Günaydın"}),
+        ]
+    );
 }
 
 #[tokio::test]

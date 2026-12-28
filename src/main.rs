@@ -6,20 +6,37 @@ use std::{
     time::Duration,
 };
 
+use clap::Parser;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use transcribe_api::{
-    HEALTH_BODY, HEALTH_PATH, dictation::Dictation, gemini::Gemini, openai, router_with_api_key,
+    HEALTH_BODY, HEALTH_PATH, dictation::Dictation, gemini, openai, router_with_api_key,
 };
 
-fn print_api_url(address: SocketAddr) {
-    println!("http://{address}{}", openai::BASE_PATH);
+#[derive(Parser)]
+#[command(version, about = "Local dictation server")]
+struct Command {
+    #[arg(long, hide = true, conflicts_with = "health_check")]
+    check_setup: bool,
+    #[command(flatten)]
+    server: settings::Options,
+    #[command(flatten)]
+    gemini: gemini::settings::GeminiOptions,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let options = settings::Settings::load()?;
+    let command = Command::parse();
+    let (options, setting) = settings::Settings::load(command.server)?;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
+    let shutdown = CancellationToken::new();
+    let apis = [openai::router_with_shutdown(shutdown.clone())];
+    let paths = apis.each_ref().map(|api| api.base_path);
+    let print_api_urls = || {
+        for path in paths {
+            println!("http://{address}{path}");
+        }
+    };
     if options.health_check {
         let response = reqwest::Client::builder()
             .no_proxy()
@@ -35,22 +52,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("Local health check failed".into());
         }
-        print_api_url(address);
+        print_api_urls();
         return Ok(());
     }
-    let provider = match options.gemini_cookie.as_deref() {
-        Some(cookie) => Gemini::with_cookie(cookie)?,
-        None => Gemini::new(options.gemini_cookie_file.as_deref())?,
-    };
+    let provider = command.gemini.build(setting).await?;
     let dictation = Dictation::new(provider)?.with_language(options.language);
-    let shutdown = CancellationToken::new();
     let app = router_with_api_key(
         Arc::new(dictation),
-        openai::router_with_shutdown(shutdown.clone()),
+        apis,
         options.transcribe_api_key.as_deref(),
     );
+    if command.check_setup {
+        return Ok(());
+    }
     let listener = TcpListener::bind((options.bind_address, options.port)).await?;
-    print_api_url(address);
+    print_api_urls();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;

@@ -4,13 +4,16 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderName, Method, StatusCode, header},
+    response::IntoResponse,
     routing::post,
 };
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tower_http::cors::{Any, CorsLayer};
 use transcribe_api::{
+    ApiFormat,
     dictation::{
         Dictation, DictationError, LANGUAGE_DEFAULT, Provider, Recording, Transcript,
         TranscriptSegment, TranscriptTiming, TranscriptionMode, parse_language,
@@ -124,7 +127,7 @@ async fn releases_the_upload_before_calling_a_byte_based_provider() {
             Recording {
                 audio: file,
                 language: "en".into(),
-                model: FileObserver::MODEL_DEFAULT,
+                model: FileObserver::MODEL_DEFAULT.into(),
             },
             TranscriptionMode::Standard,
         )
@@ -288,7 +291,7 @@ impl Provider for OtherProvider {
             return Err(DictationError::RateLimited);
         }
         let text = match (
-            recording.model,
+            recording.model.as_str(),
             recording.language.as_str(),
             recording.audio.as_ref(),
         ) {
@@ -385,9 +388,22 @@ async fn transcribe_demo(
     Ok(format!("Transcript: {}", transcript.text))
 }
 
-fn api_formats() -> Router<Arc<Dictation>> {
-    let alternate = Router::new().route("/demo/v1/audio/transcriptions", post(transcribe_demo));
-    openai::router().merge(alternate)
+fn demo_format(base_path: &'static str, routes: Router<Arc<Dictation>>) -> ApiFormat {
+    ApiFormat {
+        base_path,
+        routes,
+        cors: CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods([Method::POST])
+            .allow_headers([header::AUTHORIZATION, HeaderName::from_static("model")])
+            .expose_headers([HeaderName::from_static("x-demo")]),
+        unauthorized: || "Key required".into_response(),
+    }
+}
+
+fn api_formats() -> [ApiFormat; 2] {
+    let routes = Router::new().route("/audio/transcriptions", post(transcribe_demo));
+    [openai::router(), demo_format("/demo/v1", routes)]
 }
 
 async fn serve_app(app: Router) -> String {
@@ -400,7 +416,7 @@ async fn serve_app(app: Router) -> String {
 #[tokio::test]
 async fn requires_the_api_key_for_other_methods_at_the_health_path() {
     let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
-    let apis = Router::new().route("/", post(async || "accepted"));
+    let apis = demo_format("/", Router::new().route("/", post(async || "accepted")));
     let base = serve_app(router_with_api_key(dictation, apis, Some("test-key"))).await;
     let client = Client::new();
     assert_eq!(client.get(&base).send().await.unwrap().status(), 200);
@@ -413,6 +429,145 @@ async fn requires_the_api_key_for_other_methods_at_the_health_path() {
         .await
         .unwrap();
     assert_eq!(response.text().await.unwrap(), "accepted");
+}
+
+#[tokio::test]
+async fn protects_a_root_formats_custom_fallback() {
+    let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
+    let root = demo_format("/", Router::new().fallback(async || "custom"));
+    let nested = demo_format("/nested", Router::new().fallback(async || "nested"));
+    let base = serve_app(router_with_api_key(dictation, [root, nested], Some("test"))).await;
+    let client = Client::new();
+    let request = || client.get(format!("{base}/unknown"));
+    assert_eq!(request().send().await.unwrap().status(), 401);
+    let response = request().bearer_auth("test").send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), "custom");
+    let nested = client
+        .get(format!("{base}/nested/unknown"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nested.text().await.unwrap(), "nested");
+    assert_eq!(client.get(base).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn shares_a_prefix_between_formats_with_distinct_routes() {
+    let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
+    let demo = demo_format(
+        "/openai/v1",
+        Router::new().route("/demo", post(async || "hello")),
+    );
+    let base = serve_app(router_with_api_key(
+        dictation,
+        [openai::router(), demo],
+        Some("test"),
+    ))
+    .await;
+    let client = Client::new();
+    let request = || client.post(format!("{base}/openai/v1/demo"));
+    assert_eq!(
+        request().send().await.unwrap().text().await.unwrap(),
+        "Key required"
+    );
+    let response = request().bearer_auth("test").send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), "hello");
+    let models = client
+        .get(format!("{base}/openai/v1/models"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models.status(), 200);
+}
+
+#[tokio::test]
+async fn protects_unknown_paths_with_the_matching_format_or_a_neutral_response() {
+    let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
+    let base = serve_app(router_with_api_key(dictation, api_formats(), Some("test"))).await;
+    let client = Client::new();
+    for path in [
+        "/demo/v1",
+        "/demo/v1/",
+        "/demo/v1/unknown",
+        "/openai/v1/unknown",
+        "/other",
+    ] {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 401, "{path}");
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        if path.starts_with("/demo") {
+            assert_eq!(response.text().await.unwrap(), "Key required");
+        } else if path.starts_with("/openai") {
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "invalid_api_key");
+        } else {
+            assert_eq!(response.text().await.unwrap(), "");
+        }
+    }
+}
+
+#[tokio::test]
+async fn keeps_preflights_and_authentication_errors_specific_to_each_format() {
+    let dictation = Arc::new(Dictation::new(OtherProvider).unwrap());
+    let base = serve_app(router_with_api_key(
+        dictation,
+        api_formats(),
+        Some("secret"),
+    ))
+    .await;
+    let client = Client::new();
+    for (path, methods, allowed, exposed) in [
+        ("/demo/v1", "POST", "authorization,model", "x-demo"),
+        (
+            "/openai/v1",
+            "GET,HEAD,POST",
+            "authorization,content-type",
+            "x-ignored-parameters",
+        ),
+    ] {
+        let endpoint = format!("{base}{path}/audio/transcriptions");
+        let preflight = client
+            .request(Method::OPTIONS, &endpoint)
+            .header("origin", "null")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", allowed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), 200);
+        assert_eq!(preflight.headers()["access-control-allow-methods"], methods);
+        assert_eq!(preflight.headers()["access-control-allow-headers"], allowed);
+        let response = client
+            .post(&endpoint)
+            .header("origin", "null")
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        assert_eq!(response.headers()["access-control-expose-headers"], exposed);
+        if path == "/demo/v1" {
+            assert_eq!(response.text().await.unwrap(), "Key required");
+        } else {
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "invalid_api_key");
+        }
+    }
+    let health = client
+        .get(base)
+        .header("origin", "null")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+    assert!(
+        !health
+            .headers()
+            .contains_key("access-control-expose-headers")
+    );
 }
 
 #[tokio::test]
@@ -646,18 +801,20 @@ async fn lists_and_dispatches_only_the_models_of_each_registered_provider() {
         let response = upload_sample(&client, &base, Some(model), None).await;
         assert_eq!(response.json::<Value>().await.unwrap(), expected);
     }
-    let alternate = client
-        .post(format!("{base}/demo/v1/audio/transcriptions"))
-        .header("model", "other-words-en-US")
-        .header("language", "fr")
-        .body("sample")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        alternate.text().await.unwrap(),
-        "Transcript: other-words fr"
-    );
+    for (model, language, expected) in [
+        ("other-words-en-US", "fr", "Transcript: other-words fr"),
+        ("other-provider-clean", "en", "Transcript: Tomorrow."),
+    ] {
+        let alternate = client
+            .post(format!("{base}/demo/v1/audio/transcriptions"))
+            .header("model", model)
+            .header("language", language)
+            .body("sample")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alternate.text().await.unwrap(), expected);
+    }
     for model in [
         "other-clean",
         "other-provider-words",

@@ -1890,6 +1890,7 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "clap",
  "cookie",
  "flate2",
  "prost",
@@ -1913,6 +1914,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tower-http",
  "transcribe-core",
 ]
 

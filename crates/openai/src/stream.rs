@@ -23,21 +23,47 @@ pub(super) async fn transcribe(
             )
             .await
     });
-    let deltas = stream::unfold(receiver, |mut receiver| async move {
-        let delta = receiver.recv().await?;
-        Some((
-            Ok(json!({"type":"transcript.text.delta","delta":delta})),
-            receiver,
-        ))
-    });
-    let completion = stream::once(async move {
-        let transcript = task.await.map_err(|_| DictationError::Upstream)??;
-        Ok::<_, Failure>(json!({"type":"transcript.text.done","text":transcript.text}))
-    });
-    let mut events = Box::pin(deltas.chain(completion));
+    let mut events = Box::pin(stream::unfold(
+        (receiver, Some(task), None),
+        |(mut receiver, mut task, mut completion)| async move {
+            if let Some(pending) = task.as_mut() {
+                tokio::select! {
+                    biased;
+                    outcome = pending => {
+                        receiver.close();
+                        task = None;
+                        completion = Some(outcome);
+                    }
+                    Some(delta) = receiver.recv() => {
+                        return Some((Ok(delta_event(delta)), (receiver, task, completion)));
+                    }
+                }
+            }
+            completion.as_ref()?;
+            let event = match receiver.try_recv() {
+                Ok(delta) => Ok(delta_event(delta)),
+                Err(_) => completion
+                    .take()?
+                    .map_err(|_| DictationError::Upstream)
+                    .and_then(|transcript| transcript)
+                    .map(|transcript| json!({"type":"transcript.text.done","text":transcript.text}))
+                    .map_err(|error| match error {
+                        DictationError::UnsupportedMode => {
+                            Failure::invalid("model", "Choose a model that supports streaming.")
+                        }
+                        _ => Failure::from(error),
+                    }),
+            };
+            Some((event, (receiver, task, completion)))
+        },
+    ));
     let first = events.next().await.ok_or(DictationError::Upstream)??;
     let body = stream::iter([Ok(first)])
         .chain(events)
         .map(|event| Event::default().json_data(event.unwrap_or_else(Failure::body)));
     Ok(Sse::new(body).into_response())
+}
+
+fn delta_event(delta: String) -> serde_json::Value {
+    json!({"type":"transcript.text.delta","delta":delta})
 }

@@ -36,7 +36,7 @@ The server releases these files when the request finishes or is cancelled.
 **Requirements**
 
 - Rust and Cargo
-- FFmpeg with `fd` and `libopus` support
+- For Gemini, FFmpeg with `fd` and `libopus` support
 
 ```bash
 git clone https://github.com/mahelbir/transcribe-api.git
@@ -58,13 +58,15 @@ The [launcher](#launcher) offers two local modes.
 
 The launcher checks dependencies and creates `.env` from
 [`.env.example`](.env.example) if `.env` is missing.
+The server checks FFmpeg when it starts Gemini.
 
-The first build can take a few minutes. When the launcher prints the API URL, paste it into your app.
+The first build can take a few minutes.
+Copy the URL for your app’s API format from the launcher into your app.
 
 ### Health Check
 
-Check the server without contacting a dictation provider.
-`http://127.0.0.1:7718`
+Open `http://127.0.0.1:7718` to check the server without contacting a provider.
+If you changed `PORT`, use that port instead of `7718`.
 
 ## Configuration
 

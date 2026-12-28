@@ -55,9 +55,10 @@ impl From<DictationError> for Failure {
             DictationError::UnsupportedModel => {
                 Self::invalid("model", "This model is not available.")
             }
-            DictationError::UnsupportedMode => {
-                Self::invalid("model", "Choose a model that supports segment timestamps.")
-            }
+            DictationError::UnsupportedMode => Self::invalid(
+                "model",
+                "Choose a model that supports the requested transcription mode.",
+            ),
             DictationError::RateLimited => Self::RATE_LIMIT,
             DictationError::Timeout => Self::TIMEOUT,
             DictationError::Unavailable => Self::new(
@@ -68,7 +69,7 @@ impl From<DictationError> for Failure {
             DictationError::Authentication => Self::new(
                 StatusCode::BAD_GATEWAY,
                 "provider_authentication_error",
-                "Check the speech provider session.",
+                "Check the speech provider credentials.",
             ),
             DictationError::Upstream => Self::new(
                 StatusCode::BAD_GATEWAY,

@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
+clap.workspace = true
 cookie.workspace = true
 prost.workspace = true
 reqwest = { workspace = true, features = ["brotli", "deflate", "form", "gzip", "http2", "query", "rustls", "zstd"] }

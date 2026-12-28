@@ -46,8 +46,6 @@ fn starts_in_english_with_only_a_port() {
     assert_eq!(settings.bind_address, std::net::Ipv4Addr::LOCALHOST);
     assert!(!settings.health_check);
     assert!(settings.transcribe_api_key.is_none());
-    assert!(settings.gemini_cookie_file.is_none());
-    assert!(settings.gemini_cookie.is_none());
     assert_eq!(settings.language.as_str(), "en");
 }
 
@@ -95,42 +93,6 @@ fn preserves_spaces_and_special_characters_in_quoted_cookies() {
 }
 
 #[test]
-fn accepts_a_cookie_value_and_keeps_empty_values_disabled() {
-    for cookie in ["", "  ", "test=sample"] {
-        let options = Options::try_parse_from([BINARY_NAME, "--port", "9456"]).unwrap();
-        let settings = Settings::resolve(options, |name| {
-            (name == "GEMINI_COOKIE").then(|| cookie.to_owned())
-        })
-        .unwrap();
-        assert_eq!(
-            settings.gemini_cookie.as_deref(),
-            (!cookie.trim().is_empty()).then_some(cookie)
-        );
-        assert!(settings.gemini_cookie_file.is_none());
-    }
-}
-
-#[test]
-fn rejects_ambiguous_session_sources_unless_a_file_is_explicit() {
-    let resolve = |name: &str| match name {
-        "PORT" => Some("9456".into()),
-        "GEMINI_COOKIE" => Some("test=sample".into()),
-        "GEMINI_COOKIE_FILE" => Some("/tmp/legacy".into()),
-        _ => None,
-    };
-    let options = Options::try_parse_from([BINARY_NAME]).unwrap();
-    assert!(Settings::resolve(options, resolve).is_err());
-    let options =
-        Options::try_parse_from([BINARY_NAME, "--gemini-cookie-file", "/tmp/session"]).unwrap();
-    let settings = Settings::resolve(options, resolve).unwrap();
-    assert_eq!(
-        settings.gemini_cookie_file.unwrap(),
-        PathBuf::from("/tmp/session")
-    );
-    assert!(settings.gemini_cookie.is_none());
-}
-
-#[test]
 fn allows_an_explicit_container_bind_address() {
     let options =
         Options::try_parse_from([BINARY_NAME, "--bind-address", "0.0.0.0", "--port", "9456"])
@@ -151,22 +113,17 @@ fn rejects_bind_addresses_unreachable_from_the_local_health_check() {
 }
 
 #[test]
-fn reads_personal_settings_and_prioritizes_command_line_over_the_file() {
-    let config = b"DICTATION_LANGUAGE=fr\nPORT=9666\nGEMINI_COOKIE_FILE=/tmp/demo\n";
+fn reads_personal_settings_from_the_file() {
+    let config = b"DICTATION_LANGUAGE=fr\nPORT=9666\n";
     let entries = read_settings(&config[..]).unwrap();
-    let options =
-        Options::try_parse_from([BINARY_NAME, "--gemini-cookie-file", "/tmp/override"]).unwrap();
+    let options = Options::try_parse_from([BINARY_NAME]).unwrap();
     let settings = Settings::resolve(options, |name| entries.get(name).cloned()).unwrap();
     assert_eq!(settings.port, 9666);
-    assert_eq!(
-        settings.gemini_cookie_file.unwrap(),
-        PathBuf::from("/tmp/override")
-    );
     assert_eq!(settings.language.as_str(), "fr");
 }
 
 #[test]
-fn rejects_invalid_settings_and_keeps_blank_cookie_paths_signed_out() {
+fn rejects_invalid_languages() {
     let options = Options::try_parse_from([BINARY_NAME]).unwrap();
     let invalid = Settings::resolve(options, |name| match name {
         "PORT" => Some("9456".into()),
@@ -174,12 +131,4 @@ fn rejects_invalid_settings_and_keeps_blank_cookie_paths_signed_out() {
         _ => None,
     });
     assert!(invalid.is_err());
-    let options = Options::try_parse_from([BINARY_NAME]).unwrap();
-    let settings = Settings::resolve(options, |name| match name {
-        "PORT" => Some("9456".into()),
-        "GEMINI_COOKIE_FILE" => Some(String::new()),
-        _ => None,
-    })
-    .unwrap();
-    assert!(settings.gemini_cookie_file.is_none());
 }
