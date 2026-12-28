@@ -27,10 +27,6 @@ docker compose up -d --build --wait
 After cloning, you can also use **Start with Docker** in the
 [launcher](#launcher) to build and start the container in the background.
 
-Compose uses the `recordings` volume for temporary audio files.
-Allow space for the original upload and about 110 MiB per hour of decoded audio.
-The server releases these files when the request finishes or is cancelled.
-
 ### Manual
 
 **Requirements**
@@ -58,7 +54,6 @@ The [launcher](#launcher) offers two local modes.
 
 The launcher checks dependencies and creates `.env` from
 [`.env.example`](.env.example) if `.env` is missing.
-The server checks FFmpeg when it starts Gemini.
 
 The first build can take a few minutes.
 Copy the URL for your app’s API format from the launcher into your app.
@@ -66,16 +61,15 @@ Copy the URL for your app’s API format from the launcher into your app.
 ### Health Check
 
 Open `http://127.0.0.1:7718` to check the server without contacting a provider.
-If you changed `PORT`, use that port instead of `7718`.
 
 ## Configuration
 
-| `.env` variable         | Default                  | Description                                                                          |
-|-------------------------|--------------------------|--------------------------------------------------------------------------------------|
-| `PORT`                  | `7718` in `.env.example` | Required local TCP port.                                                             |
-| `TRANSCRIBE_API_KEY`    | None                     | Optional [API key](#api-key) shared by all clients.                                  |
-| `DICTATION_LANGUAGE`    | `en`                     | Default language for transcription.                                                  |
-| `GEMINI_COOKIE`         | None                     | Optional [Google session cookies](docs/providers/gemini.md#optional-google-session). |
+| `.env` variable      | Default                  | Description                                                                          |
+|----------------------|--------------------------|--------------------------------------------------------------------------------------|
+| `PORT`               | `7718` in `.env.example` | Required local TCP port.                                                             |
+| `TRANSCRIBE_API_KEY` | None                     | Optional [API key](#api-key) shared by all clients.                                  |
+| `DICTATION_LANGUAGE` | `en`                     | Default language for transcription.                                                  |
+| `GEMINI_COOKIE`      | None                     | Optional [Google session cookies](docs/providers/gemini.md#optional-google-session). |
 
 ### API Key
 

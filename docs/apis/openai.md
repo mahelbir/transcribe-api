@@ -4,15 +4,13 @@ Set your app’s base URL to `http://127.0.0.1:7718/openai/v1` or replace `127.0
 `transcribe-api` sends recordings to your configured provider.
 You don't need an OpenAI account.
 
-If you haven’t set a [server API key](../../README.md#api-key), leave your app’s **API Key** field blank or enter `local` if required.
+If you haven’t set a [server API key](../../README.md#api-key), leave your app’s **API Key** field blank or enter
+`local` if required.
 
 ## Upload a recording
 
 If you set a key, export `TRANSCRIBE_API_KEY` in your shell and add
 `-H "Authorization: Bearer $TRANSCRIBE_API_KEY"` to curl commands.
-
-This example uses `gemini-smart`. You can use any
-[model on your server](#models-and-languages).
 
 ```bash
 curl http://127.0.0.1:7718/openai/v1/audio/transcriptions \
@@ -51,10 +49,10 @@ An invalid language suffix on a known model returns HTTP 400.
 
 ## Compatibility
 
-| Mode | Multipart fields | Response |
-| --- | --- | --- |
-| Default | `file`, optional `model` | JSON or plain text |
-| Streaming | Add `stream=true` or `stream=1` | Server-sent events |
+| Mode               | Multipart fields                           | Response                 |
+|--------------------|--------------------------------------------|--------------------------|
+| Default            | `file`, optional `model`                   | JSON or plain text       |
+| Streaming          | Add `stream=true` or `stream=1`            | Server-sent events       |
 | Segment timestamps | `model` and `response_format=verbose_json` | JSON with timed segments |
 
 ### Supported
@@ -72,9 +70,8 @@ On success, `transcript.text.done` contains the full transcript in `text`.
 
 For segment timestamps, explicitly select a model that supports them.
 For example, with [Gemini](../providers/gemini.md#streaming-and-segment-times),
-use `model=gemini-detailed` or `model=gemini-detailed-en-US`.
-With `response_format=verbose_json`, `timestamp_granularities[]=segment` is
-optional.
+use `model=gemini-detailed`. 
+With `response_format=verbose_json`, `timestamp_granularities[]=segment` is optional.
 The response includes `text`, total `duration` in seconds, `language` and
 `segments`.
 The `language` field reports the language the server sent to the provider.
