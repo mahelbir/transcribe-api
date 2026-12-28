@@ -26,15 +26,13 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 
-use crate::{
-    audio,
-    dictation::{
-        DictationError as Failure, Provider, Recording, RecordingAudio, Transcript,
-        TranscriptTiming, TranscriptionMode, while_connected,
-    },
-};
 use protocol::Frames;
 use session::Session;
+use transcribe_audio as audio;
+use transcribe_core::{
+    DictationError as Failure, Provider, Recording, RecordingAudio, Transcript, TranscriptTiming,
+    TranscriptionMode, while_connected,
+};
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const MODEL_SMART: &str = "gemini-smart";
@@ -616,15 +614,15 @@ impl Gemini {
         let mut transcript = Transcript {
             word_parts: word_parts.filter(|_| matches!(mode, TranscriptionMode::Standard)),
             timing: matches!(mode, TranscriptionMode::Segments).then(|| TranscriptTiming {
-                duration: seconds(pcm.len()),
+                duration: seconds(pcm.pcm_bytes()),
                 language: language.clone(),
                 segments: Vec::new(),
             }),
             ..Transcript::default()
         };
-        let upload = upload.for_recording(pcm.len());
+        let upload = upload.for_recording(pcm.pcm_bytes());
         let mut offset = 0;
-        let short_smart = model == MODEL_SMART && pcm.len() <= RECORDING_SHORT_BYTES;
+        let short_smart = model == MODEL_SMART && pcm.pcm_bytes() <= RECORDING_SHORT_BYTES;
         let prepare_first = async {
             #[cfg(test)]
             tests::pause_encoding().await?;

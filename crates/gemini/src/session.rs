@@ -8,7 +8,7 @@ use cookie::Cookie;
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue};
 use sha1::{Digest, Sha1};
 
-use crate::dictation::DictationError;
+use transcribe_core::DictationError;
 
 #[cfg(test)]
 mod tests;

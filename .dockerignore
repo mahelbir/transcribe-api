@@ -302,6 +302,10 @@ LICENSE
 
 # ignore-files: project
 **/*.cookie
+**/tests.rs
+**/tests/
+**/fixtures.rs
+**/fixtures/
 
 # ignore-files: guard
 **/.env

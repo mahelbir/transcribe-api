@@ -1,31 +1,12 @@
 use super::*;
-
-pub(crate) async fn silent_flac(seconds: usize) -> Bytes {
-    let encoded = create_ffmpeg_command()
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("anullsrc=r=16000:cl=mono:d={seconds}"),
-            "-f",
-            "flac",
-            "pipe:1",
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert!(encoded.status.success());
-    encoded.stdout.into()
-}
+use fixtures::silent_flac;
 
 #[tokio::test]
 async fn decodes_recordings_longer_than_thirty_minutes() {
     let decoded = decode_audio(RecordingAudio::Bytes(silent_flac(1801).await))
         .await
         .unwrap();
-    assert_eq!(decoded.len(), 1801 * BYTES_PER_SECOND as u64);
+    assert_eq!(decoded.pcm_bytes(), 1801 * BYTES_PER_SECOND as u64);
 }
 
 #[tokio::test]
@@ -53,7 +34,7 @@ async fn preserves_samples_across_timestamp_gaps() {
     let audio = decode_audio(RecordingAudio::Bytes(encoded.stdout.into()))
         .await
         .unwrap();
-    assert!(audio.len().abs_diff(96_000) < 1024);
+    assert!(audio.pcm_bytes().abs_diff(96_000) < 1024);
 }
 
 #[tokio::test]
@@ -105,5 +86,5 @@ async fn converts_pcm_to_webm_opus_without_a_deadline() {
     assert_eq!(&webm[..4], &[0x1a, 0x45, 0xdf, 0xa3]);
     assert!(webm.windows(8).any(|part| part == b"OpusHead"));
     let decoded = decode_audio(RecordingAudio::Bytes(webm)).await.unwrap();
-    assert!(decoded.len().abs_diff(32000) < 1024);
+    assert!(decoded.pcm_bytes().abs_diff(32000) < 1024);
 }

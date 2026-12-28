@@ -1,5 +1,4 @@
 use super::*;
-use crate::dictation::Dictation;
 use axum::{
     Router,
     extract::{Form, Query, Request},
@@ -18,6 +17,7 @@ use std::{
     },
 };
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::Notify};
+use transcribe_core::Dictation;
 
 const RECOGNIZER_NATURAL: &str = "intelligent-dictation";
 const CLIP_NATURAL: Clip<'_> = Clip {
@@ -587,7 +587,7 @@ async fn rejects_a_broken_final_frame_before_contacting_gemini() {
     let (provider, requests) = fixture(Reply::Denied, None, "en").await;
     let dictation = Dictation::new(provider).unwrap();
     for (model, seconds, missing_bytes) in [(MODEL_DETAILED, 185, 5), (MODEL_SMART, 60, 1)] {
-        let mut audio = audio::tests::silent_flac(seconds).await;
+        let mut audio = audio::fixtures::silent_flac(seconds).await;
         audio.truncate(audio.len() - missing_bytes);
         let (updates, mut deltas) = tokio::sync::mpsc::channel(1);
         let transcript = dictation

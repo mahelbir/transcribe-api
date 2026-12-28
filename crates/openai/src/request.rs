@@ -5,10 +5,7 @@ use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 
 use super::error::Failure;
-use crate::{
-    audio,
-    dictation::{DictationError, Language, RecordingAudio, parse_language},
-};
+use transcribe_core::{DictationError, Language, RecordingAudio, parse_language, recording};
 
 const IGNORED_FIELDS: [&str; 3] = ["prompt", "temperature", "keywords"];
 const FORM_FIELDS: [&str; 7] = [
@@ -70,7 +67,7 @@ impl TranscriptionRequest {
                 continue;
             }
             if name == "file" {
-                let mut file = audio::temporary_file().await?;
+                let mut file = recording::temporary_file().await?;
                 let mut empty = true;
                 while let Some(chunk) = field.chunk().await? {
                     file.write_all(&chunk)
@@ -79,7 +76,7 @@ impl TranscriptionRequest {
                     empty &= chunk.is_empty();
                 }
                 if !empty {
-                    audio = RecordingAudio::File(audio::finish_file(file).await?);
+                    audio = RecordingAudio::File(recording::finish_file(file).await?);
                 }
                 continue;
             }

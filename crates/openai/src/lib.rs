@@ -14,12 +14,12 @@ mod error;
 mod request;
 mod stream;
 
-use crate::dictation::{Dictation, DictationError, TranscriptionMode};
 use error::Failure;
 use request::{ResponseFormat, TranscriptionRequest};
+use transcribe_core::{Dictation, DictationError, TranscriptionMode};
 
 pub const BASE_PATH: &str = "/openai/v1";
-pub(crate) const IGNORED_PARAMETERS: HeaderName = HeaderName::from_static("x-ignored-parameters");
+pub const IGNORED_PARAMETERS: HeaderName = HeaderName::from_static("x-ignored-parameters");
 const MODELS_PATH: &str = "/models";
 const TRANSCRIPTIONS_PATH: &str = "/audio/transcriptions";
 

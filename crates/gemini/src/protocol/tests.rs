@@ -21,7 +21,7 @@ fn keeps_the_finals_in_order_with_their_word_parts() {
 
 fn timed_transcript(duration: f64) -> Transcript {
     Transcript {
-        timing: Some(crate::dictation::TranscriptTiming {
+        timing: Some(transcribe_core::TranscriptTiming {
             language: "tr".to_owned(),
             duration,
             segments: Vec::new(),

@@ -1851,23 +1851,69 @@ name = "transcribe-api"
 version = "1.0.0"
 dependencies = [
  "axum",
+ "clap",
+ "dotenvy",
+ "reqwest",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower-http",
+ "transcribe-core",
+ "transcribe-gemini",
+ "transcribe-openai",
+]
+
+[[package]]
+name = "transcribe-audio"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "tokio",
+ "transcribe-core",
+]
+
+[[package]]
+name = "transcribe-core"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "transcribe-gemini"
+version = "1.0.0"
+dependencies = [
+ "axum",
  "base64",
  "bytes",
- "clap",
  "cookie",
- "dotenvy",
  "flate2",
- "futures-util",
  "prost",
  "reqwest",
  "serde_json",
  "sha1",
- "subtle",
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "transcribe-audio",
+ "transcribe-core",
+]
+
+[[package]]
+name = "transcribe-openai"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "serde_json",
+ "tokio",
  "tokio-util",
- "tower-http",
+ "transcribe-core",
 ]
 
 [[package]]

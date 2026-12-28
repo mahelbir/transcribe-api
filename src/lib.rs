@@ -1,7 +1,6 @@
-mod audio;
-pub mod dictation;
-pub mod gemini;
-pub mod openai;
+pub use transcribe_core as dictation;
+pub use transcribe_gemini as gemini;
+pub use transcribe_openai as openai;
 
 use axum::{
     Json, Router,

@@ -22,23 +22,26 @@ RUN tar -xJf ffmpeg.tar.xz && cd ffmpeg-9.1 && \
 
 FROM toolchain AS builder
 COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
 COPY src/ src/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo clean --locked --release --package transcribe-api && \
+    cargo clean --locked --release --workspace && \
     cargo build --locked --release --bin transcribe-api && \
     install -d -m 1777 /runtime/tmp && \
     install -D -m 0555 target/release/transcribe-api /runtime/usr/local/bin/transcribe-api && \
     strip /runtime/usr/local/bin/transcribe-api
 
-FROM scratch AS runtime
+FROM scratch AS runtime-base
 WORKDIR /app
 ENV PATH=/usr/local/bin
 COPY --from=builder /runtime/ /
-COPY --from=audio /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 USER 65532:65532
 STOPSIGNAL SIGINT
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/transcribe-api", "--health-check"]
 ENTRYPOINT ["/usr/local/bin/transcribe-api", "--bind-address", "0.0.0.0"]
+
+FROM runtime-base AS runtime
+COPY --from=audio /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg

@@ -4,32 +4,22 @@ use bytes::Bytes;
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter, Take},
     process::{Child, Command},
-    task,
 };
 
-use crate::dictation::{DictationError as Failure, RecordingAudio};
+use transcribe_core::{
+    DictationError as Failure, RecordingAudio,
+    recording::{finish_file, temporary_file},
+};
 
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 pub const SAMPLE_RATE: u32 = 16_000;
-pub(crate) const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
+pub const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
 pub const BYTES_PER_SECOND: usize = SAMPLE_RATE as usize * 2;
 const CONFIG_ERROR: Failure = Failure::Unavailable;
-
-pub async fn temporary_file() -> Result<tokio::fs::File, Failure> {
-    task::spawn_blocking(tempfile::tempfile)
-        .await
-        .map_err(|_| CONFIG_ERROR)?
-        .map(tokio::fs::File::from_std)
-        .map_err(|_| CONFIG_ERROR)
-}
-
-pub async fn finish_file(mut file: tokio::fs::File) -> Result<File, Failure> {
-    file.flush().await.map_err(|_| CONFIG_ERROR)?;
-    file.rewind().await.map_err(|_| CONFIG_ERROR)?;
-    Ok(file.into_std().await)
-}
 
 async fn recording_file(audio: RecordingAudio) -> Result<File, Failure> {
     match audio {
@@ -114,7 +104,7 @@ pub async fn decode_audio(audio: RecordingAudio) -> Result<DecodedAudio, Failure
 }
 
 impl DecodedAudio {
-    pub fn len(&self) -> u64 {
+    pub fn pcm_bytes(&self) -> u64 {
         self.bytes
     }
 

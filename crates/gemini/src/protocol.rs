@@ -8,10 +8,8 @@ use prost::{
 };
 use serde_json::Value;
 
-use crate::{
-    audio::{OPUS_FRAME_DURATION, SAMPLE_RATE},
-    dictation::{DictationError as Failure, Transcript, TranscriptSegment},
-};
+use transcribe_audio::{OPUS_FRAME_DURATION, SAMPLE_RATE};
+use transcribe_core::{DictationError as Failure, Transcript, TranscriptSegment};
 
 #[cfg(test)]
 mod tests;

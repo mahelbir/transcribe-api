@@ -1,4 +1,3 @@
-use crate::dictation::DictationError;
 use axum::{
     Json,
     extract::multipart::MultipartError,
@@ -6,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
+use transcribe_core::DictationError;
 
 #[derive(Debug)]
 pub(crate) struct Failure {

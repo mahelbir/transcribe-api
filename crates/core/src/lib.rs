@@ -1,3 +1,5 @@
+pub mod recording;
+
 use std::{fs::File, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
@@ -29,7 +31,7 @@ pub fn parse_language(language: &str) -> Result<Language, &'static str> {
     Ok(Language(language.to_owned()))
 }
 
-pub(crate) enum RecordingAudio {
+pub enum RecordingAudio {
     Bytes(Bytes),
     File(File),
 }
@@ -79,7 +81,7 @@ pub enum TranscriptionMode {
     Segments,
 }
 
-pub(crate) async fn while_connected<T>(
+pub async fn while_connected<T>(
     updates: Option<&mpsc::Sender<String>>,
     work: impl Future<Output = Result<T, DictationError>>,
 ) -> Result<T, DictationError> {
@@ -341,7 +343,7 @@ impl Dictation {
             .await
     }
 
-    pub(crate) async fn transcribe_audio(
+    pub async fn transcribe_audio(
         &self,
         audio: RecordingAudio,
         model_id: Option<&str>,

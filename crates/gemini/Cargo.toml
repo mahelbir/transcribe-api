@@ -1,0 +1,26 @@
+[package]
+name = "transcribe-gemini"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+cookie.workspace = true
+prost.workspace = true
+reqwest = { workspace = true, features = ["brotli", "deflate", "form", "gzip", "http2", "query", "rustls", "zstd"] }
+serde_json.workspace = true
+sha1.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+transcribe-audio.workspace = true
+transcribe-core.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+flate2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "test-util"] }
+tokio-rustls.workspace = true
+transcribe-audio = { workspace = true, features = ["test-fixtures"] }

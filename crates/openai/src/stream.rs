@@ -6,7 +6,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::{Failure, TranscriptionRequest};
-use crate::dictation::{Dictation, DictationError, TranscriptionMode};
+use transcribe_core::{Dictation, DictationError, TranscriptionMode};
 
 pub(super) async fn transcribe(
     dictation: Arc<Dictation>,
