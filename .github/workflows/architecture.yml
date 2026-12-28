@@ -24,15 +24,18 @@ jobs:
               cargo check --locked --package "$package" --all-targets
             done
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
-      - name: Check test prerequisites
+      - name: Test with the project's FFmpeg build
         shell: bash
         run: |
           docker compose version
-          sudo apt-get update
-          sudo apt-get install --yes ffmpeg
+          docker build --target ffmpeg-binary --build-arg FFMPEG_TEST_FIXTURES=true \
+            --output "type=local,dest=$RUNNER_TEMP/ffmpeg-bin" .
+          test -x "$RUNNER_TEMP/ffmpeg-bin/ffmpeg"
+          export PATH="$RUNNER_TEMP/ffmpeg-bin:$PATH"
+          ffmpeg -version
           ffmpeg -hide_banner -protocols | grep -w fd
           ffmpeg -hide_banner -encoders | grep -w libopus
-      - run: cargo test --workspace --locked
+          cargo test --workspace --locked
 
   image:
     runs-on: ubuntu-24.04

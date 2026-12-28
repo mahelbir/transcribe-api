@@ -9,7 +9,12 @@ RUN tar -xzf opus.tar.gz && cd opus-1.6.1 && \
     ./configure --disable-shared --disable-doc --disable-extra-programs && \
     make -j"$(nproc)" && make install
 ADD --checksum=sha256:1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz ffmpeg.tar.xz
-RUN tar -xJf ffmpeg.tar.xz && cd ffmpeg-9.1 && \
+ARG FFMPEG_TEST_FIXTURES=false
+RUN if [ "$FFMPEG_TEST_FIXTURES" = true ]; then \
+        set -- --enable-indev=lavfi --enable-filter=anullsrc,sine,asetpts \
+            --enable-encoder=flac --enable-muxer=flac; \
+    fi && \
+    tar -xJf ffmpeg.tar.xz && cd ffmpeg-9.1 && \
     ./configure --disable-everything --disable-autodetect --disable-network \
     --disable-doc --disable-debug --disable-x86asm --disable-ffplay --disable-ffprobe \
     --enable-small --enable-libopus --pkg-config-flags=--static --extra-ldflags=-static \
@@ -17,8 +22,11 @@ RUN tar -xJf ffmpeg.tar.xz && cd ffmpeg-9.1 && \
     --enable-demuxer=mov,mp3,wav,flac,ogg,matroska,aac,pcm_s16le \
     --enable-parser=aac,aac_latm,flac,mpegaudio,opus,vorbis \
     --enable-decoder=aac,aac_latm,alac,mp3,mp3float,flac,opus,vorbis,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8 \
-    --enable-encoder=pcm_s16le,libopus --enable-filter=aresample,aformat,anull && \
+    --enable-encoder=pcm_s16le,libopus --enable-filter=aresample,aformat,anull "$@" && \
     make -j"$(nproc)" ffmpeg && install -m 0555 ffmpeg /usr/local/bin/ffmpeg
+
+FROM scratch AS ffmpeg-binary
+COPY --from=audio /usr/local/bin/ffmpeg /ffmpeg
 
 FROM toolchain AS builder
 COPY Cargo.toml Cargo.lock ./
