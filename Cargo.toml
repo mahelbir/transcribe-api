@@ -9,6 +9,9 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
+[workspace.lints.clippy]
+self_named_module_files = "deny"
+
 [workspace.dependencies]
 transcribe-audio = { path = "crates/audio" }
 transcribe-core = { path = "crates/core" }
@@ -39,6 +42,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 axum.workspace = true
