@@ -1,6 +1,14 @@
 name: Workspace architecture
 
-on: [push, pull_request]
+on:
+  push:
+    paths-ignore: &ignored_paths
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
+  pull_request:
+    paths-ignore: *ignored_paths
 
 permissions:
   contents: read
